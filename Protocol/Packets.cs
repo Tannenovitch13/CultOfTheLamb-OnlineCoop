@@ -25,6 +25,9 @@ namespace COTLOnlineCoop.Protocol
         SceneTransition = 30,
         RoomChange = 31,
         CrusadeMapNode = 32,
+        LocationActivate = 33,
+        DungeonRegenerate = 34,
+        TransitionResume = 35,
 
         CoopLifecycle = 40,
         CombatAction = 41,
@@ -146,6 +149,12 @@ namespace COTLOnlineCoop.Protocol
         public bool HasPlayerPos;
         public float PlayerPosX;
         public float PlayerPosY;
+        public float PlayerFacingAngle;
+        public int PlayerState;
+        public int SceneHash;
+        public bool HasRoom;
+        public int RoomX;
+        public int RoomY;
 
         public void Write(BinaryWriter w)
         {
@@ -165,6 +174,12 @@ namespace COTLOnlineCoop.Protocol
             w.Write(HasPlayerPos);
             w.Write(PlayerPosX);
             w.Write(PlayerPosY);
+            w.Write(PlayerFacingAngle);
+            w.Write(PlayerState);
+            w.Write(SceneHash);
+            w.Write(HasRoom);
+            w.Write(RoomX);
+            w.Write(RoomY);
         }
 
         public static InputFramePacket Read(BinaryReader r)
@@ -186,7 +201,13 @@ namespace COTLOnlineCoop.Protocol
                 AimWorldY = r.ReadSingle(),
                 HasPlayerPos = r.ReadBoolean(),
                 PlayerPosX = r.ReadSingle(),
-                PlayerPosY = r.ReadSingle()
+                PlayerPosY = r.ReadSingle(),
+                PlayerFacingAngle = r.ReadSingle(),
+                PlayerState = r.ReadInt32(),
+                SceneHash = r.ReadInt32(),
+                HasRoom = r.ReadBoolean(),
+                RoomX = r.ReadInt32(),
+                RoomY = r.ReadInt32()
             };
         }
     }

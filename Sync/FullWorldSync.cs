@@ -252,10 +252,25 @@ namespace COTLOnlineCoop.Sync
             for (int i = 0; i < count; i++)
             {
                 EnemySyncData e = EnemySyncData.Read(r);
-                if (localEnemies == null || e.Index < 0 || e.Index >= localEnemies.Count)
+                if (localEnemies == null || localEnemies.Count == 0)
                     continue;
 
-                Health h = localEnemies[e.Index];
+                Health h = null;
+                if (e.Index >= 0 && e.Index < localEnemies.Count)
+                {
+                    Health candidate = localEnemies[e.Index];
+                    if (candidate != null && candidate.gameObject != null && candidate.gameObject.name.GetHashCode() == e.TypeHash)
+                    {
+                        h = candidate;
+                    }
+                }
+
+                // Fallback if Health.team2.Shuffle() reordered indices mid-combat: match nearest enemy with same TypeHash
+                if (h == null)
+                {
+                    h = FindClosestHealth(localEnemies, new Vector2(e.PosX, e.PosY), e.TypeHash, maxDist: 6.0f);
+                }
+
                 if (h == null || h.gameObject == null)
                     continue;
 

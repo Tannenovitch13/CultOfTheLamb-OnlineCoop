@@ -44,7 +44,7 @@ namespace COTLOnlineCoop.Sync
         public bool IsConnectedSession => ActiveTransport != null && ActiveTransport.IsConnected && Role != NetRole.None;
         public bool IsOverlayBlockingGameplay { get; set; }
 
-        public bool FreeCameraInBase { get; set; } = false;
+        public bool IndependentCamera { get; set; } = true;
         public bool SyncEnemies { get; set; } = true;
         public bool SyncCombatAndDamage { get; set; } = true;
         public bool SyncProjectiles { get; set; } = true;
@@ -59,16 +59,35 @@ namespace COTLOnlineCoop.Sync
         public int? PendingDungeonSeed { get; set; }
         public int? PendingRoomX { get; set; }
         public int? PendingRoomY { get; set; }
+        public FollowerLocation? PendingLocation { get; set; }
         public bool IsApplyingRemoteTransition { get; private set; }
         public bool IsApplyingRemoteRoomChange { get; private set; }
         public bool IsApplyingRemoteCoopLifecycle { get; private set; }
+        public bool IsApplyingRemoteLocation { get; private set; }
+        public bool IsApplyingRemoteRegenerate { get; private set; }
         public bool ClientWorldLoaded { get; private set; }
+        private bool _clientHasCompletedInitialLoad;
+
+        // Latest Host scene/room context (Opus fix #5: prevent cross-scene/room position teleports)
+        private string _lastHostScene = "";
+        private bool _lastHostHasBiome;
+        private int _lastHostRoomX;
+        private int _lastHostRoomY;
+        private float _lambStateMismatch;
+
+        // Prepared transition metadata on Host (captured in MMTransition.Play, sent in LoadScene AFTER CallBack!)
+        private MMTransition.TransitionType _preparedTransitionType = MMTransition.TransitionType.ChangeRoomWaitToResume;
+        private string _preparedTransitionScene = "";
 
         // Anti-softlock drift watchdogs
         private float _sceneMismatchTimer;
         private float _roomMismatchTimer;
         private float _convStuckTimer;
         private float _lastResyncRequestTime;
+        private string _lastBroadcastScene = "";
+        private float _lastBroadcastSceneTime;
+        private Coroutine _transitionSafetyCoroutine;
+        private Coroutine _queuedRemoteLoadCoroutine;
 
         public List<string> EventLog { get; } = new List<string>();
         private const int MaxLogEntries = 30;
@@ -193,10 +212,14 @@ namespace COTLOnlineCoop.Sync
             NetRole previousRole = Role;
             Role = NetRole.None;
             ClientWorldLoaded = false;
+            _clientHasCompletedInitialLoad = false;
             _hasWorldState = false;
+            _lastHostScene = "";
+            _lambStateMismatch = 0f;
             PendingDungeonSeed = null;
             PendingRoomX = null;
             PendingRoomY = null;
+            PendingLocation = null;
             RemoteName = "";
             PingMs = 0;
 
@@ -358,14 +381,21 @@ namespace COTLOnlineCoop.Sync
             AddLog($"Déconnexion: {reason}");
             if (Role == NetRole.Client)
             {
-                Role = NetRole.None;
+                StopSession();
             }
         }
 
         private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
         {
+            // Opus fix: ignore additive scene loads so watchdogs & state aren't clobbered
+            if (mode == LoadSceneMode.Additive) return;
+
             FullSync?.ResetSceneCaches();
             _lastLambAnim = "";
+            _hasWorldState = false;
+            _lambStateMismatch = 0f;
+            InputManager.Remote.Clear();
+
             if (!IsConnectedSession) return;
 
             if (Role == NetRole.Client && IsPlayableScene(scene.name))
@@ -389,8 +419,16 @@ namespace COTLOnlineCoop.Sync
 
         private IEnumerator FinalizeClientSceneJoinRoutine(string sceneName)
         {
+            // Wait for LocationManager initialization before spawning Goat so we don't race PlacePlayer
+            float locWait = 8f;
+            while (LocationManager._Instance != null && !LocationManager._Instance.IsInitialized && locWait > 0f)
+            {
+                locWait -= Time.unscaledDeltaTime;
+                yield return null;
+            }
+
             // Wait until PlayerFarming Lamb exists
-            float timeout = 15f;
+            float timeout = 12f;
             while (PlayerFarming.playersCount < 1 && timeout > 0f)
             {
                 timeout -= Time.unscaledDeltaTime;
@@ -404,8 +442,8 @@ namespace COTLOnlineCoop.Sync
             yield return new WaitForSecondsRealtime(0.25f);
             EnsureGoatSpawned(playEffects: false);
 
-            // Wait briefly for Goat to finish spawning
-            float goatWait = 5f;
+            // Wait for Goat to finish spawning (even during territory entrance walks)
+            float goatWait = 10f;
             while (PlayerFarming.playersCount < 2 && goatWait > 0f)
             {
                 goatWait -= Time.unscaledDeltaTime;
@@ -413,6 +451,26 @@ namespace COTLOnlineCoop.Sync
             }
 
             CoopManager.RefreshCoopPlayerRewired();
+
+            // Snap Client camera directly onto Goat so it never pans wildly from Lamb
+            if (IndependentCamera && CameraFollowTarget.Instance != null && PlayerFarming.players.Count > 1 && PlayerFarming.players[1] != null)
+            {
+                CameraFollowTarget.Instance.SnapTo(PlayerFarming.players[1].transform.position);
+            }
+
+            // Opus fix #6: Apply pending indoor sub-location (e.g. Church/Temple, Ratau Inside) after init
+            if (PendingLocation.HasValue)
+            {
+                FollowerLocation targetLoc = PendingLocation.Value;
+                PendingLocation = null;
+                if (targetLoc != FollowerLocation.None && PlayerFarming.Location != targetLoc)
+                {
+                    HandleRemoteLocationActivate(targetLoc);
+                }
+            }
+
+            // Guarantee loading screen always clears even on territories that don't invoke ResumePlay
+            StartTransitionSafetyWatchdog(sceneName);
 
             // If Host was in a specific dungeon room, jump to that room
             if (PendingRoomX.HasValue && PendingRoomY.HasValue && BiomeGenerator.Instance != null)
@@ -503,9 +561,9 @@ namespace COTLOnlineCoop.Sync
                 }
             }
 
-            // Send local input frame at 30 Hz (or immediately on button edge)
+            // Send local input frame at 30 Hz OR immediately on any button edge for ultra-crisp attacks/dodges
             _inputSendTimer += dt;
-            if (_inputSendTimer >= InputSendInterval)
+            if (_inputSendTimer >= InputSendInterval || InputManager.HasPendingEdge)
             {
                 _inputSendTimer = 0f;
                 SendLocalInput();
@@ -531,7 +589,6 @@ namespace COTLOnlineCoop.Sync
                 if (IsPlayableScene(SceneManager.GetActiveScene().name))
                 {
                     FullSync?.TickHost(dt);
-                    AssistHostGoatPositionIfSnagged(Time.deltaTime);
                 }
 
                 _inventorySyncTimer += dt;
@@ -545,43 +602,207 @@ namespace COTLOnlineCoop.Sync
             {
                 if (_hasWorldState)
                 {
-                    SmoothReconcilePlayersOnClient(Time.deltaTime);
+                    SmoothReconcileLocalGoatOnClient(Time.deltaTime);
                 }
                 FullSync?.TickClientSmooth(Time.deltaTime);
             }
         }
 
         /// <summary>
-        /// If Host's Goat gets caught on a rock/fence corner while Client walked cleanly past it,
-        /// gently guide Host's Goat toward Client's reported position so the friend never gets snagged!
+        /// P0 ZERO-SLIDING FIX: Called from Harmony Postfix on PlayerController.Update() —
+        /// runs AFTER PlayerController.Update() and BEFORE SimpleSpineAnimator.Update().
+        /// Drives smooth position catch-up, StateMachine.CURRENT_STATE, normalized facingAngle,
+        /// speed, and Spine.AnimationState.TimeScale = 1f so remote players NEVER ice-skate!
         /// </summary>
-        private void AssistHostGoatPositionIfSnagged(float dt)
+        public void ApplyRemoteLocomotionPostUpdate(PlayerController pc, PlayerFarming pf)
         {
-            var rem = InputManager.Remote;
-            if (!rem.HasPlayerPos || Time.realtimeSinceStartup - rem.LastReceivedTime > 0.5f)
+            if (Time.timeScale <= 0f || pf.GoToAndStopping)
                 return;
 
-            if (PlayerFarming.players == null || PlayerFarming.players.Count < 2)
-                return;
+            float dt = Time.deltaTime;
+            if (dt <= 0f) return;
 
-            PlayerFarming goat = PlayerFarming.players[1];
-            if (goat == null || !goat.gameObject.activeInHierarchy || goat.GoToAndStopping)
-                return;
-
-            if (goat.state != null && (goat.state.CURRENT_STATE == StateMachine.State.InActive ||
-                                       goat.state.CURRENT_STATE == StateMachine.State.CustomAnimation))
-                return;
-
-            Vector3 clientPos = new Vector3(rem.PlayerPos.x, rem.PlayerPos.y, goat.transform.position.z);
-            float dist = Vector3.Distance(goat.transform.position, clientPos);
-            if (dist > 6.0f && dist < 25.0f)
+            if (Role == NetRole.Host && !pf.isLamb)
             {
-                goat.transform.position = clientPos;
+                // Host driving Client's Goat
+                var rem = InputManager.Remote;
+                if (!rem.HasPlayerPos || Time.realtimeSinceStartup - rem.LastReceivedTime > 0.8f)
+                    return;
+
+                // Opus fix #5: Do not apply Goat positions from a different scene or dungeon room!
+                string myScene = SceneManager.GetActiveScene().name ?? "";
+                if (rem.SceneHash != 0 && rem.SceneHash != myScene.GetHashCode())
+                    return;
+                bool myHasRoom = BiomeGenerator.Instance != null && BiomeGenerator.Instance.CurrentRoom != null;
+                if (myHasRoom && rem.HasRoom &&
+                    (BiomeGenerator.Instance.CurrentX != rem.RoomX || BiomeGenerator.Instance.CurrentY != rem.RoomY))
+                    return;
+
+                StateMachine.State curSm = pf.state != null ? pf.state.CURRENT_STATE : StateMachine.State.Idle;
+                StateMachine.State remSm = (StateMachine.State)rem.PlayerState;
+                bool inLocomotion = IsLocomotionState(curSm);
+
+                if (inLocomotion)
+                {
+                    Vector3 oldPos = pf.transform.position;
+                    Vector3 target = new Vector3(rem.PlayerPos.x, rem.PlayerPos.y, oldPos.z);
+                    float dist = Vector3.Distance(oldPos, target);
+
+                    if (dist > 6.0f && dist < 35.0f)
+                    {
+                        pf.transform.position = target;
+                    }
+                    else if (dist > 0.25f)
+                    {
+                        float catchup = Mathf.Lerp(pc.RunSpeed * 0.9f, pc.RunSpeed * 2.2f, Mathf.Clamp01((dist - 0.25f) / 2.5f));
+                        pf.transform.position = Vector3.MoveTowards(oldPos, target, dt * catchup);
+                    }
+
+                    Vector3 delta = pf.transform.position - oldPos;
+                    bool wantsMove = IsMovingState(remSm) ||
+                                     (rem.Horizontal * rem.Horizontal + rem.Vertical * rem.Vertical) > 0.02f ||
+                                     (dist > 0.25f && delta.sqrMagnitude > 0.0001f);
+
+                    ApplyCleanLocomotionAnimation(pc, pf, wantsMove, remSm, delta, rem.PlayerFacingAngle);
+                }
             }
-            else if (dist > 2.2f && dist <= 6.0f)
+            else if (Role == NetRole.Client && pf.isLamb && _hasWorldState && _latestLambState.Exists)
             {
-                goat.transform.position = Vector3.MoveTowards(goat.transform.position, clientPos, dt * 8f);
+                // Opus fix #5: Do not apply Lamb positions from a different scene or dungeon room!
+                string myScene = SceneManager.GetActiveScene().name ?? "";
+                if (!string.IsNullOrEmpty(_lastHostScene) && _lastHostScene != myScene)
+                    return;
+                bool myHasRoom = BiomeGenerator.Instance != null && BiomeGenerator.Instance.CurrentRoom != null;
+                if (myHasRoom && _lastHostHasBiome &&
+                    (BiomeGenerator.Instance.CurrentX != _lastHostRoomX || BiomeGenerator.Instance.CurrentY != _lastHostRoomY))
+                    return;
+
+                // Client mirroring Host's Lamb
+                Vector3 oldPos = pf.transform.position;
+                Vector3 target = new Vector3(_latestLambState.PosX, _latestLambState.PosY, _latestLambState.PosZ);
+                float dist = Vector3.Distance(oldPos, target);
+
+                if (dist >= 4.5f)
+                {
+                    pf.transform.position = target;
+                }
+                else if (dist >= 0.05f)
+                {
+                    float speed = Mathf.Lerp(pc.RunSpeed * 1.1f, pc.RunSpeed * 2.5f, Mathf.Clamp01(dist / 2.5f));
+                    pf.transform.position = Vector3.MoveTowards(oldPos, target, dt * speed);
+                }
+
+                // Prevent double-movement from UnitObject physics on mirrored remote Lamb
+                if (pf.unitObject != null)
+                {
+                    pf.unitObject.vx = 0f;
+                    pf.unitObject.vy = 0f;
+                }
+
+                StateMachine.State hostSm = (StateMachine.State)_latestLambState.State;
+                StateMachine.State localSm = pf.state != null ? pf.state.CURRENT_STATE : StateMachine.State.Idle;
+                _lambStateMismatch = (localSm == hostSm) ? 0f : (_lambStateMismatch + dt);
+
+                if (IsLocomotionState(hostSm) && IsLocomotionState(localSm))
+                {
+                    Vector3 delta = pf.transform.position - oldPos;
+                    bool wantsMove = IsMovingState(hostSm) || (dist >= 0.05f && delta.sqrMagnitude > 0.0001f);
+                    ApplyCleanLocomotionAnimation(pc, pf, wantsMove, hostSm, delta, _latestLambState.FacingAngle);
+                }
+                else if (pf.state != null)
+                {
+                    float normAngle = Utils.Repeat(_latestLambState.FacingAngle, 360f);
+                    pf.state.facingAngle = normAngle;
+                    pf.state.LookAngle = normAngle;
+
+                    // Opus fix #2: Require state mismatch to persist > 0.3s so fresh attacks/dodges are never cancelled by a stale 20 Hz tick,
+                    // and include winter states via IsLocomotionState(hostSm)!
+                    if (_lambStateMismatch > 0.3f &&
+                        (IsLocomotionState(hostSm) ||
+                         hostSm == StateMachine.State.Idle_CarryingBody ||
+                         hostSm == StateMachine.State.Moving_CarryingBody ||
+                         hostSm == StateMachine.State.Meditate))
+                    {
+                        bool wasLocked = pf.state.LockStateChanges;
+                        pf.state.LockStateChanges = false;
+                        pf.state.CURRENT_STATE = hostSm;
+                        pf.state.LockStateChanges = wasLocked;
+                        _lambStateMismatch = 0f;
+                    }
+                }
             }
+        }
+
+        private static void ApplyCleanLocomotionAnimation(
+            PlayerController pc,
+            PlayerFarming pf,
+            bool wantsMove,
+            StateMachine.State remoteSm,
+            Vector3 moveDelta,
+            float remoteFacingAngle)
+        {
+            if (pf.state == null) return;
+
+            if (wantsMove)
+            {
+                float rawAngle = moveDelta.sqrMagnitude > 0.0004f
+                    ? Utils.GetAngle(Vector3.zero, moveDelta)
+                    : remoteFacingAngle;
+                float angle = Utils.Repeat(rawAngle, 360f);
+                pf.state.facingAngle = angle;
+                pf.state.LookAngle = angle;
+
+                StateMachine.State targetMoveState = (remoteSm == StateMachine.State.Moving_Winter || pc.BlizzardAnims)
+                    ? StateMachine.State.Moving_Winter
+                    : StateMachine.State.Moving;
+
+                if (pf.state.CURRENT_STATE != targetMoveState)
+                {
+                    pf.state.CURRENT_STATE = targetMoveState;
+                }
+
+                pc.speed = pc.RunSpeed;
+                if (pf.Spine != null && pf.Spine.AnimationState != null)
+                {
+                    pf.Spine.AnimationState.TimeScale = 1f;
+                }
+            }
+            else
+            {
+                float angle = Utils.Repeat(remoteFacingAngle, 360f);
+                pf.state.facingAngle = angle;
+                pf.state.LookAngle = angle;
+
+                StateMachine.State targetIdleState = (remoteSm == StateMachine.State.Idle_Winter || pc.BlizzardAnims)
+                    ? StateMachine.State.Idle_Winter
+                    : StateMachine.State.Idle;
+
+                if (pf.state.CURRENT_STATE != targetIdleState)
+                {
+                    pf.state.CURRENT_STATE = targetIdleState;
+                }
+
+                pc.speed = 0f;
+                if (pf.Spine != null && pf.Spine.AnimationState != null)
+                {
+                    pf.Spine.AnimationState.TimeScale = 1f;
+                }
+            }
+        }
+
+        private static bool IsLocomotionState(StateMachine.State s)
+        {
+            return s == StateMachine.State.Idle ||
+                   s == StateMachine.State.Moving ||
+                   s == StateMachine.State.Idle_Winter ||
+                   s == StateMachine.State.Moving_Winter;
+        }
+
+        private static bool IsMovingState(StateMachine.State s)
+        {
+            return s == StateMachine.State.Moving ||
+                   s == StateMachine.State.Moving_Winter ||
+                   s == StateMachine.State.Moving_CarryingBody;
         }
 
         private void UpdatePlayerKeyboardFlags()
@@ -619,9 +840,10 @@ namespace COTLOnlineCoop.Sync
         private IEnumerator SendWorldSnapshotDelayed(float delay)
         {
             yield return new WaitForSecondsRealtime(delay);
-            if (IsConnectedSession && Role == NetRole.Host)
+            string cur = SceneManager.GetActiveScene().name;
+            if (IsConnectedSession && Role == NetRole.Host && IsPlayableScene(cur))
             {
-                SendWorldSnapshot(SceneManager.GetActiveScene().name);
+                SendWorldSnapshot(cur);
             }
         }
 
@@ -650,6 +872,10 @@ namespace COTLOnlineCoop.Sync
                     w.Write(roomY);
                     w.Write(GameManager.CurrentDungeonFloor);
                     w.Write(GameManager.CurrentDungeonLayer);
+                    w.Write(GameManager.Layer2);
+                    w.Write(GameManager.DungeonUseAllLayers);
+                    w.Write((int)PlayerFarming.Location);
+                    w.Write((int)PlayerFarming.LastLocation);
                     w.Write(saveBytes.Length);
                     w.Write(saveBytes);
                     lamb.Write(w);
@@ -666,27 +892,60 @@ namespace COTLOnlineCoop.Sync
             }
         }
 
+        public void PrepareHostSceneTransition(string sceneName, MMTransition.TransitionType transitionType, MMTransition.Effect effect)
+        {
+            _preparedTransitionScene = sceneName ?? "";
+            _preparedTransitionType = transitionType;
+            if (IsDungeonSceneName(sceneName))
+            {
+                PendingDungeonSeed = UnityEngine.Random.Range(10000, int.MaxValue - 1);
+            }
+            else
+            {
+                PendingDungeonSeed = null;
+            }
+        }
+
+        public void BroadcastHostReturnedToMenu()
+        {
+            if (!IsConnectedSession || Role != NetRole.Host) return;
+            SendChat("L'hôte retourne au menu principal.");
+        }
+
+        public void BroadcastPreparedSceneTransition(string sceneName, MMTransition.Effect effect)
+        {
+            MMTransition.TransitionType transType = (sceneName == _preparedTransitionScene)
+                ? _preparedTransitionType
+                : MMTransition.TransitionType.ChangeRoomWaitToResume;
+            BroadcastSceneTransition(sceneName, transType, effect);
+        }
+
         public void BroadcastSceneTransition(string sceneName, MMTransition.TransitionType transitionType, MMTransition.Effect effect)
         {
             if (!IsConnectedSession || Role != NetRole.Host)
                 return;
 
-            if (string.IsNullOrEmpty(sceneName) || sceneName == MMTransition.NO_SCENE)
+            if (string.IsNullOrEmpty(sceneName) || sceneName == MMTransition.NO_SCENE || sceneName.IndexOf("Buffer", StringComparison.OrdinalIgnoreCase) >= 0)
                 return;
+
+            if (sceneName == _lastBroadcastScene && Time.realtimeSinceStartup - _lastBroadcastSceneTime < 1.0f)
+                return;
+            _lastBroadcastScene = sceneName;
+            _lastBroadcastSceneTime = Time.realtimeSinceStartup;
 
             try
             {
-                // Pre-agree on deterministic dungeon seed BEFORE entering any dungeon scene!
-                bool isDungeonScene = sceneName.IndexOf("Dungeon", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool isDungeonScene = IsDungeonSceneName(sceneName);
                 int agreedSeed = 0;
                 if (isDungeonScene)
                 {
-                    agreedSeed = UnityEngine.Random.Range(10000, int.MaxValue - 1);
-                    PendingDungeonSeed = agreedSeed;
+                    if (!PendingDungeonSeed.HasValue)
+                        PendingDungeonSeed = UnityEngine.Random.Range(10000, int.MaxValue - 1);
+                    agreedSeed = PendingDungeonSeed.Value;
                 }
-                else if (BiomeGenerator.Instance != null)
+                else
                 {
-                    agreedSeed = BiomeGenerator.Instance.Seed;
+                    PendingDungeonSeed = null;
                 }
 
                 byte[] saveBytes = DataManager.Instance != null
@@ -700,7 +959,11 @@ namespace COTLOnlineCoop.Sync
                     w.Write((int)effect);
                     w.Write(GameManager.CurrentDungeonFloor);
                     w.Write(GameManager.CurrentDungeonLayer);
-                    w.Write(isDungeonScene || BiomeGenerator.Instance != null);
+                    w.Write(GameManager.Layer2);
+                    w.Write(GameManager.DungeonUseAllLayers);
+                    w.Write((int)PlayerFarming.Location);
+                    w.Write((int)PlayerFarming.LastLocation);
+                    w.Write(isDungeonScene);
                     w.Write(agreedSeed);
                     w.Write(saveBytes.Length);
                     if (saveBytes.Length > 0) w.Write(saveBytes);
@@ -713,6 +976,192 @@ namespace COTLOnlineCoop.Sync
             {
                 Plugin.Log.LogError($"[MultiplayerManager] BroadcastSceneTransition error: {ex}");
             }
+        }
+
+        public void BroadcastLocationActivate(FollowerLocation location)
+        {
+            if (!IsConnectedSession || Role != NetRole.Host)
+                return;
+
+            byte[] packet = PacketCodec.Build(PacketType.LocationActivate, w => w.Write((int)location));
+            ActiveTransport.Send(packet, reliable: true);
+        }
+
+        public void BroadcastDungeonRegenerate(int newSeed)
+        {
+            if (!IsConnectedSession || Role != NetRole.Host)
+                return;
+
+            byte[] packet = PacketCodec.Build(PacketType.DungeonRegenerate, w =>
+            {
+                w.Write(newSeed);
+                w.Write(GameManager.CurrentDungeonFloor);
+                w.Write(GameManager.CurrentDungeonLayer);
+            });
+            ActiveTransport.Send(packet, reliable: true);
+            AddLog($"Nouvel étage de donjon (seed={newSeed})");
+        }
+
+        public void BroadcastTransitionResume()
+        {
+            if (!IsConnectedSession || Role != NetRole.Host)
+                return;
+
+            byte[] packet = PacketCodec.Build(PacketType.TransitionResume, w => w.Write(SceneManager.GetActiveScene().name));
+            ActiveTransport.Send(packet, reliable: true);
+        }
+
+        private static bool IsDungeonSceneName(string sceneName)
+        {
+            if (string.IsNullOrEmpty(sceneName)) return false;
+            if (sceneName.Equals("Dungeon Ratau Home", StringComparison.OrdinalIgnoreCase))
+                return false;
+            return sceneName.IndexOf("Dungeon", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static MMTransition.TransitionType GetSafeTransitionTypeForScene(string sceneName, MMTransition.TransitionType requested)
+        {
+            if (string.IsNullOrEmpty(sceneName)) return MMTransition.TransitionType.ChangeSceneAutoResume;
+            if (sceneName.Equals("Base Biome 1", StringComparison.OrdinalIgnoreCase) || IsDungeonSceneName(sceneName))
+            {
+                return requested == MMTransition.TransitionType.ChangeSceneAutoResume
+                    ? MMTransition.TransitionType.ChangeSceneAutoResume
+                    : MMTransition.TransitionType.ChangeRoomWaitToResume;
+            }
+            return MMTransition.TransitionType.ChangeSceneAutoResume;
+        }
+
+        /// <summary>
+        /// P0 FIX: Safely resets MMTransition without NRE or leaving cFadeOut non-null permanently!
+        /// </summary>
+        private static void SafeResetTransition()
+        {
+            try
+            {
+                var inst = MMTransition.Instance;
+                if (inst != null)
+                {
+                    inst.StopAllCoroutines();
+                    var tr = HarmonyLib.Traverse.Create(inst);
+                    tr.Field("cFadeOut").SetValue(null);
+                    tr.Field("currentTransition").SetValue(null);
+                    if (inst.Images != null)
+                    {
+                        foreach (var img in inst.Images)
+                        {
+                            if (img != null && img.Image != null) img.Alpha = 0f;
+                        }
+                    }
+                    if (inst.loadingIcon != null) inst.loadingIcon.gameObject.SetActive(false);
+                    if (inst.LoadingText != null) inst.LoadingText.text = "";
+                    if (inst.pentagramImage != null) inst.pentagramImage.enabled = false;
+                    inst.gameObject.SetActive(false);
+                }
+                MMTransition.IsPlaying = false;
+                MMTransition.CanResume = true;
+                Time.timeScale = 1f;
+                try { SimulationManager.UnPause(); } catch { }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[MultiplayerManager] SafeResetTransition warning: {ex.Message}");
+            }
+        }
+
+        private static void CloseAllOpenClientMenus()
+        {
+            try
+            {
+                if (Lamb.UI.UIMenuBase.ActiveMenus != null)
+                {
+                    var copy = new List<Lamb.UI.UIMenuBase>(Lamb.UI.UIMenuBase.ActiveMenus);
+                    foreach (var menu in copy)
+                    {
+                        if (menu != null)
+                        {
+                            try { menu.Hide(immediate: true); } catch { }
+                        }
+                    }
+                }
+                if (MonoSingleton<UINavigatorNew>.Instance != null)
+                {
+                    MonoSingleton<UINavigatorNew>.Instance.Clear();
+                    MonoSingleton<UINavigatorNew>.Instance.LockInput = false;
+                    MonoSingleton<UINavigatorNew>.Instance.LockNavigation = false;
+                    MonoSingleton<UINavigatorNew>.Instance.AllowInputOnlyFromPlayer = null;
+                }
+            }
+            catch { }
+        }
+
+        private void StartRemoteSceneLoadWhenSafe(string sceneName, MMTransition.TransitionType safeType, MMTransition.Effect effect, Action callback)
+        {
+            if (_queuedRemoteLoadCoroutine != null)
+            {
+                StopCoroutine(_queuedRemoteLoadCoroutine);
+            }
+            _queuedRemoteLoadCoroutine = StartCoroutine(RemoteSceneLoadRoutine(sceneName, safeType, effect, callback));
+        }
+
+        private IEnumerator RemoteSceneLoadRoutine(string sceneName, MMTransition.TransitionType safeType, MMTransition.Effect effect, Action callback)
+        {
+            // If Unity is mid-BufferScene Addressables load, wait up to 4s for it to finish instead of aborting Addressables!
+            float wait = 4.0f;
+            while (SceneManager.GetActiveScene().name.IndexOf("Buffer", StringComparison.OrdinalIgnoreCase) >= 0 && wait > 0f)
+            {
+                wait -= Time.unscaledDeltaTime;
+                yield return null;
+            }
+
+            CloseAllOpenClientMenus();
+            if (MMTransition.IsPlaying)
+            {
+                SafeResetTransition();
+                yield return null;
+            }
+
+            IsApplyingRemoteTransition = true;
+            try
+            {
+                MMTransition.Play(safeType, effect, sceneName, 1.2f, "", callback);
+            }
+            finally
+            {
+                IsApplyingRemoteTransition = false;
+                _queuedRemoteLoadCoroutine = null;
+            }
+        }
+
+        public void StartCurrentSceneTransitionWatchdog()
+        {
+            StartTransitionSafetyWatchdog(SceneManager.GetActiveScene().name);
+        }
+
+        private void StartTransitionSafetyWatchdog(string expectedScene)
+        {
+            if (_transitionSafetyCoroutine != null)
+            {
+                StopCoroutine(_transitionSafetyCoroutine);
+            }
+            _transitionSafetyCoroutine = StartCoroutine(EnsureTransitionResumesRoutine(expectedScene));
+        }
+
+        private IEnumerator EnsureTransitionResumesRoutine(string expectedScene)
+        {
+            // Give dungeon generation & location init enough time (5.5s) before nudging ResumePlay
+            yield return new WaitForSecondsRealtime(5.5f);
+            if (MMTransition.IsPlaying && SceneManager.GetActiveScene().name == expectedScene)
+            {
+                Plugin.Log.LogInfo($"[MultiplayerManager] Auto-resuming loading screen for {expectedScene}");
+                try { MMTransition.CanResume = true; MMTransition.ResumePlay(); } catch { }
+                yield return new WaitForSecondsRealtime(2.5f);
+                if (MMTransition.IsPlaying && SceneManager.GetActiveScene().name == expectedScene)
+                {
+                    Plugin.Log.LogWarning($"[MultiplayerManager] SafeResetTransition for stuck loading screen on {expectedScene}");
+                    SafeResetTransition();
+                }
+            }
+            _transitionSafetyCoroutine = null;
         }
 
         public void BroadcastRoomChange(int x, int y, int seed)
@@ -805,10 +1254,22 @@ namespace COTLOnlineCoop.Sync
             if (data == null || data.Length < 1)
                 return;
 
-            using var ms = new MemoryStream(data);
-            using var r = new BinaryReader(ms, Encoding.UTF8);
+            PacketType type = (PacketType)data[0];
+            try
+            {
+                using var ms = new MemoryStream(data);
+                using var r = new BinaryReader(ms, Encoding.UTF8);
+                type = (PacketType)r.ReadByte();
+                DispatchPacketBody(type, r);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogError($"[MultiplayerManager] HandlePacketReceived({type}) exception: {ex}");
+            }
+        }
 
-            PacketType type = (PacketType)r.ReadByte();
+        private void DispatchPacketBody(PacketType type, BinaryReader r)
+        {
             switch (type)
             {
                 case PacketType.Hello:
@@ -952,6 +1413,53 @@ namespace COTLOnlineCoop.Sync
                         FullSync?.HandleCrusadeMapNode(r);
                     break;
                 }
+                case PacketType.LocationActivate:
+                {
+                    if (Role == NetRole.Client)
+                    {
+                        FollowerLocation loc = (FollowerLocation)r.ReadInt32();
+                        HandleRemoteLocationActivate(loc);
+                    }
+                    break;
+                }
+                case PacketType.DungeonRegenerate:
+                {
+                    if (Role == NetRole.Client)
+                    {
+                        int seed = r.ReadInt32();
+                        GameManager.CurrentDungeonFloor = r.ReadInt32();
+                        GameManager.CurrentDungeonLayer = r.ReadInt32();
+                        PendingDungeonSeed = seed;
+                        if (BiomeGenerator.Instance != null)
+                        {
+                            IsApplyingRemoteRegenerate = true;
+                            try
+                            {
+                                BiomeGenerator.Instance.Seed = seed;
+                                BiomeGenerator.Instance.Regenerate(null);
+                            }
+                            finally
+                            {
+                                IsApplyingRemoteRegenerate = false;
+                            }
+                        }
+                    }
+                    break;
+                }
+                case PacketType.TransitionResume:
+                {
+                    if (Role == NetRole.Client)
+                    {
+                        string hostScene = r.ReadString();
+                        // Opus fix #9: Never reveal an unfinished dungeon before BiomeGenerator finishes generating!
+                        bool dungeonReady = BiomeGenerator.Instance == null || BiomeGenerator.Instance.CurrentRoom != null;
+                        if (MMTransition.IsPlaying && SceneManager.GetActiveScene().name == hostScene && dungeonReady)
+                        {
+                            try { MMTransition.CanResume = true; MMTransition.ResumePlay(); } catch { }
+                        }
+                    }
+                    break;
+                }
                 case PacketType.TrinketSync:
                 {
                     FullSync?.HandleTrinketSync(r);
@@ -1002,6 +1510,44 @@ namespace COTLOnlineCoop.Sync
             }
         }
 
+        private void HandleRemoteLocationActivate(FollowerLocation targetLoc)
+        {
+            if (targetLoc == FollowerLocation.None || PlayerFarming.Location == targetLoc)
+                return;
+
+            IsApplyingRemoteLocation = true;
+            try
+            {
+                if (LocationManager.LocationManagers != null &&
+                    LocationManager.LocationManagers.TryGetValue(targetLoc, out LocationManager targetMgr) &&
+                    targetMgr != null)
+                {
+                    FollowerLocation prev = PlayerFarming.Location;
+                    if (prev != FollowerLocation.None && prev != targetLoc)
+                    {
+                        try { LocationManager.DeactivateLocation(prev); } catch { }
+                    }
+                    targetMgr.gameObject.SetActive(true);
+                    LocationManager.ActivateLocation(targetLoc);
+                    PlayerFarming.Location = targetLoc;
+                    AddLog($"Sous-territoire synchronisé -> {targetLoc}");
+                }
+                else
+                {
+                    // Opus fix #6: Manager not registered yet — defer until scene init finishes
+                    PendingLocation = targetLoc;
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[MultiplayerManager] HandleRemoteLocationActivate({targetLoc}) error: {ex.Message}");
+            }
+            finally
+            {
+                IsApplyingRemoteLocation = false;
+            }
+        }
+
         private void HandleWorldSnapshot(BinaryReader r)
         {
             try
@@ -1013,6 +1559,10 @@ namespace COTLOnlineCoop.Sync
                 int roomY = r.ReadInt32();
                 int floor = r.ReadInt32();
                 int layer = r.ReadInt32();
+                bool layer2 = r.ReadBoolean();
+                bool useAllLayers = r.ReadBoolean();
+                FollowerLocation curLoc = (FollowerLocation)r.ReadInt32();
+                FollowerLocation lastLoc = (FollowerLocation)r.ReadInt32();
                 int saveLen = r.ReadInt32();
                 byte[] saveBytes = r.ReadBytes(saveLen);
                 _latestLambState = PlayerSyncData.Read(r);
@@ -1029,43 +1579,30 @@ namespace COTLOnlineCoop.Sync
                 PendingDungeonSeed = hasBiome ? seed : (int?)null;
                 PendingRoomX = hasBiome ? roomX : (int?)null;
                 PendingRoomY = hasBiome ? roomY : (int?)null;
+                PendingLocation = curLoc != FollowerLocation.None ? curLoc : (FollowerLocation?)null;
                 GameManager.CurrentDungeonFloor = floor;
                 GameManager.CurrentDungeonLayer = layer;
+                GameManager.DungeonUseAllLayers = useAllLayers;
+                PlayerFarming.LastLocation = lastLoc;
                 CoopManager.CoopActive = true;
                 ClientWorldLoaded = false;
 
                 AddLog($"Snapshot reçu ({saveLen / 1024} Ko). Chargement de {sceneName}...");
 
-                IsApplyingRemoteTransition = true;
-                try
+                MMTransition.TransitionType safeType = GetSafeTransitionTypeForScene(sceneName, MMTransition.TransitionType.ChangeRoomWaitToResume);
+                StartRemoteSceneLoadWhenSafe(sceneName, safeType, MMTransition.Effect.BlackFade, delegate
                 {
+                    DataManager.Instance = deserialized;
+                    SaveAndLoad.Loaded = true;
+                    _clientHasCompletedInitialLoad = true;
+                    SaveAndLoad.OnLoadComplete?.Invoke();
+                    DifficultyManager.ForceDifficulty(DataManager.Instance.MetaData.Difficulty);
                     if (MonoSingleton<UINavigatorNew>.Instance != null)
                     {
-                        MonoSingleton<UINavigatorNew>.Instance.Clear();
+                        MonoSingleton<UINavigatorNew>.Instance.LockInput = false;
+                        MonoSingleton<UINavigatorNew>.Instance.LockNavigation = false;
                     }
-                    MMTransition.Play(
-                        MMTransition.TransitionType.ChangeRoomWaitToResume,
-                        MMTransition.Effect.BlackFade,
-                        sceneName,
-                        1.5f,
-                        "",
-                        delegate
-                        {
-                            DataManager.Instance = deserialized;
-                            SaveAndLoad.Loaded = true;
-                            SaveAndLoad.OnLoadComplete?.Invoke();
-                            DifficultyManager.ForceDifficulty(DataManager.Instance.MetaData.Difficulty);
-                            if (MonoSingleton<UINavigatorNew>.Instance != null)
-                            {
-                                MonoSingleton<UINavigatorNew>.Instance.LockInput = false;
-                                MonoSingleton<UINavigatorNew>.Instance.LockNavigation = false;
-                            }
-                        });
-                }
-                finally
-                {
-                    IsApplyingRemoteTransition = false;
-                }
+                });
             }
             catch (Exception ex)
             {
@@ -1081,6 +1618,10 @@ namespace COTLOnlineCoop.Sync
             MMTransition.Effect effect = (MMTransition.Effect)r.ReadInt32();
             int floor = r.ReadInt32();
             int layer = r.ReadInt32();
+            bool layer2 = r.ReadBoolean();
+            bool useAllLayers = r.ReadBoolean();
+            FollowerLocation curLoc = (FollowerLocation)r.ReadInt32();
+            FollowerLocation lastLoc = (FollowerLocation)r.ReadInt32();
             bool hasSeed = r.ReadBoolean();
             int seed = r.ReadInt32();
             int saveLen = r.ReadInt32();
@@ -1088,7 +1629,12 @@ namespace COTLOnlineCoop.Sync
 
             GameManager.CurrentDungeonFloor = floor;
             GameManager.CurrentDungeonLayer = layer;
+            GameManager.DungeonUseAllLayers = useAllLayers;
+            PlayerFarming.LastLocation = lastLoc;
             PendingDungeonSeed = hasSeed ? seed : (int?)null;
+            PendingRoomX = null;
+            PendingRoomY = null;
+            PendingLocation = null;
             CoopManager.CoopActive = true;
 
             DataManager updatedSave = null;
@@ -1105,22 +1651,20 @@ namespace COTLOnlineCoop.Sync
             }
 
             AddLog($"Suivi de l'hôte vers {sceneName}...");
-            IsApplyingRemoteTransition = true;
-            try
+            MMTransition.TransitionType safeType = GetSafeTransitionTypeForScene(sceneName, transType);
+            StartRemoteSceneLoadWhenSafe(sceneName, safeType, effect, delegate
             {
-                MMTransition.Play(transType, effect, sceneName, 1.5f, "", delegate
+                if (updatedSave != null)
                 {
-                    if (updatedSave != null)
-                    {
-                        DataManager.Instance = updatedSave;
-                        SaveAndLoad.Loaded = true;
-                    }
-                });
-            }
-            finally
-            {
-                IsApplyingRemoteTransition = false;
-            }
+                    // Opus fix #7: Initialize save callbacks & difficulty when first world arrives via SceneTransition
+                    bool firstLoad = !_clientHasCompletedInitialLoad;
+                    DataManager.Instance = updatedSave;
+                    SaveAndLoad.Loaded = true;
+                    _clientHasCompletedInitialLoad = true;
+                    if (firstLoad) SaveAndLoad.OnLoadComplete?.Invoke();
+                    DifficultyManager.ForceDifficulty(DataManager.Instance.MetaData.Difficulty);
+                }
+            });
         }
 
         private void HandleWorldStateTick(BinaryReader r)
@@ -1136,6 +1680,10 @@ namespace COTLOnlineCoop.Sync
             int hostRoomX = r.ReadInt32();
             int hostRoomY = r.ReadInt32();
             bool hostInConv = r.ReadBoolean();
+            _lastHostScene = hostScene;
+            _lastHostHasBiome = hostHasBiome;
+            _lastHostRoomX = hostRoomX;
+            _lastHostRoomY = hostRoomY;
             _hasWorldState = true;
 
             if (DataManager.Instance != null)
@@ -1337,50 +1885,27 @@ namespace COTLOnlineCoop.Sync
             };
         }
 
-        private void SmoothReconcilePlayersOnClient(float dt)
+        private void SmoothReconcileLocalGoatOnClient(float dt)
         {
-            if (PlayerFarming.players == null) return;
+            if (PlayerFarming.players == null || !_latestGoatState.Exists || PlayerFarming.players.Count < 2)
+                return;
 
-            // Player 0 (Lamb = Host): tighter interpolation since Lamb is driven remotely
-            if (_latestLambState.Exists && PlayerFarming.players.Count > 0)
-            {
-                PlayerFarming lamb = PlayerFarming.players[0];
-                if (lamb != null && lamb.gameObject.activeInHierarchy)
-                {
-                    ReconcileTransform(lamb, _latestLambState, dt, snapThreshold: 4.0f, deadzone: 0.08f, lerpSpeed: 16f, syncFacing: true);
-                }
-            }
+            // Opus fix #5: Only reconcile when in the same scene & room as Host
+            string myScene = SceneManager.GetActiveScene().name ?? "";
+            if (!string.IsNullOrEmpty(_lastHostScene) && _lastHostScene != myScene)
+                return;
 
-            // Player 1 (Goat = Local Client): gentle reconciliation to preserve crisp local prediction
-            if (_latestGoatState.Exists && PlayerFarming.players.Count > 1)
-            {
-                PlayerFarming goat = PlayerFarming.players[1];
-                if (goat != null && goat.gameObject.activeInHierarchy)
-                {
-                    ReconcileTransform(goat, _latestGoatState, dt, snapThreshold: 4.5f, deadzone: 0.85f, lerpSpeed: 6f, syncFacing: false);
-                }
-            }
-        }
+            PlayerFarming goat = PlayerFarming.players[1];
+            if (goat == null || !goat.gameObject.activeInHierarchy)
+                return;
 
-        private static void ReconcileTransform(PlayerFarming pf, in PlayerSyncData state, float dt, float snapThreshold, float deadzone, float lerpSpeed, bool syncFacing)
-        {
-            Vector3 target = new Vector3(state.PosX, state.PosY, state.PosZ);
-            Vector3 current = pf.transform.position;
-            float dist = Vector3.Distance(current, target);
+            Vector3 target = new Vector3(_latestGoatState.PosX, _latestGoatState.PosY, _latestGoatState.PosZ);
+            float dist = Vector3.Distance(goat.transform.position, target);
 
-            if (dist >= snapThreshold)
+            // Opus fix #1: Client is sole authority for local Goat locomotion; only snap beyond the Host's 35-unit follow range!
+            if (dist >= 35.0f)
             {
-                pf.transform.position = target;
-            }
-            else if (dist >= deadzone)
-            {
-                pf.transform.position = Vector3.Lerp(current, target, Mathf.Clamp01(dt * lerpSpeed));
-            }
-
-            if (syncFacing && pf.state != null)
-            {
-                pf.state.facingAngle = state.FacingAngle;
-                pf.state.LookAngle = state.LookAngle;
+                goat.transform.position = target;
             }
         }
 
@@ -1415,8 +1940,12 @@ namespace COTLOnlineCoop.Sync
                 }
             }
 
-            // Sync Host (Lamb) Spine animation & flip on Client so attacks/rolls/emotes look identical
-            if (index == 0 && !string.IsNullOrEmpty(data.AnimName) && pf.Spine != null && pf.Spine.AnimationState != null)
+            // Only override raw Spine animation on Host (Lamb) for special non-locomotion states;
+            // let SimpleSpineAnimator natively drive directional Idle/Moving animations without fighting!
+            StateMachine.State hostSm = (StateMachine.State)data.State;
+            bool isBasicLocomotion = hostSm == StateMachine.State.Idle || hostSm == StateMachine.State.Moving ||
+                                     hostSm == StateMachine.State.Idle_Winter || hostSm == StateMachine.State.Moving_Winter;
+            if (index == 0 && !isBasicLocomotion && !string.IsNullOrEmpty(data.AnimName) && pf.Spine != null && pf.Spine.AnimationState != null)
             {
                 if (pf.Spine.skeleton != null && Mathf.Abs(data.SkeletonScaleX) > 0.01f)
                 {
@@ -1430,6 +1959,17 @@ namespace COTLOnlineCoop.Sync
                     pf.Spine.AnimationState.SetAnimation(0, data.AnimName, data.AnimLoop);
                     _lastLambAnim = data.AnimName;
                 }
+            }
+            else if (index == 0 && isBasicLocomotion)
+            {
+                // Opus fix #3: Restore locomotion Spine animation once when returning from a special animation!
+                if (_lastLambAnim != "" && !string.IsNullOrEmpty(data.AnimName) &&
+                    pf.Spine != null && pf.Spine.AnimationState != null &&
+                    pf.Spine.skeleton?.Data?.FindAnimation(data.AnimName) != null)
+                {
+                    pf.Spine.AnimationState.SetAnimation(0, data.AnimName, data.AnimLoop);
+                }
+                _lastLambAnim = "";
             }
 
             // Weapon / Curse / Relic sync
@@ -1485,7 +2025,17 @@ namespace COTLOnlineCoop.Sync
 
         public void ExecuteRemoteRoomChange(int x, int y)
         {
-            if (BiomeGenerator.Instance == null) return;
+            // Opus fix #8: Defer if BiomeGenerator isn't generated yet, and skip duplicate room entries
+            var bg = BiomeGenerator.Instance;
+            if (bg == null || bg.CurrentRoom == null)
+            {
+                PendingRoomX = x;
+                PendingRoomY = y;
+                return;
+            }
+            if (bg.CurrentX == x && bg.CurrentY == y)
+                return;
+
             IsApplyingRemoteRoomChange = true;
             try
             {

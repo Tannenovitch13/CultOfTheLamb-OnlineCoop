@@ -54,10 +54,10 @@ namespace COTLOnlineCoop.Patches
             var vim = MultiplayerManager.Instance.InputManager;
             if (playerFarming == null)
             {
-                // For global queries (like dialogue advance), combine local Player 0 + remote
                 Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
                 bool local = !IsUiBlockingInput && p0 != null && p0.GetButtonDown(button);
-                bool remote = !IsMenuOnlyAction(button) && vim.Remote.GetButtonDown(button);
+                // Only allow shared AdvanceDialogue (64) from remote on global queries, never while local menus are open
+                bool remote = button == 64 && (UIMenuBase.ActiveMenus == null || UIMenuBase.ActiveMenus.Count == 0) && vim.Remote.GetButtonDown(button);
                 __result = local || remote;
                 return false;
             }
@@ -91,7 +91,7 @@ namespace COTLOnlineCoop.Patches
             {
                 Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
                 bool local = !IsUiBlockingInput && p0 != null && p0.GetButton(button);
-                bool remote = !IsMenuOnlyAction(button) && vim.Remote.GetButtonHeld(button);
+                bool remote = button == 64 && (UIMenuBase.ActiveMenus == null || UIMenuBase.ActiveMenus.Count == 0) && vim.Remote.GetButtonHeld(button);
                 __result = local || remote;
                 return false;
             }
@@ -124,7 +124,7 @@ namespace COTLOnlineCoop.Patches
             {
                 Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
                 bool local = !IsUiBlockingInput && p0 != null && p0.GetButtonUp(button);
-                bool remote = !IsMenuOnlyAction(button) && vim.Remote.GetButtonUp(button);
+                bool remote = button == 64 && (UIMenuBase.ActiveMenus == null || UIMenuBase.ActiveMenus.Count == 0) && vim.Remote.GetButtonUp(button);
                 __result = local || remote;
                 return false;
             }
@@ -156,13 +156,7 @@ namespace COTLOnlineCoop.Patches
             if (playerFarming == null)
             {
                 Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
-                float local = (!IsUiBlockingInput && p0 != null) ? p0.GetAxis(axis) : 0f;
-                if (Mathf.Abs(local) > 0.05f)
-                {
-                    __result = local;
-                    return false;
-                }
-                __result = IsMenuOnlyAction(axis) ? 0f : vim.Remote.GetAxis(axis);
+                __result = (!IsUiBlockingInput && p0 != null) ? p0.GetAxis(axis) : 0f;
                 return false;
             }
 
@@ -192,7 +186,7 @@ namespace COTLOnlineCoop.Patches
             var vim = MultiplayerManager.Instance.InputManager;
             if (playerFarming != null && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
             {
-                __result = vim.GetRemoteAimScreenPosition();
+                __result = vim.GetRemoteAimScreenPosition(playerFarming);
                 return false;
             }
 
@@ -205,6 +199,43 @@ namespace COTLOnlineCoop.Patches
 
             __result = UnityEngine.Input.mousePosition;
             return false;
+        }
+
+        /// <summary>
+        /// P0 FIX: PlayerSpells.Update/CastSpell calls GetLastActiveController(playerFarming).type without null check!
+        /// On Host, Goat's Rewired Player 1 has 0 controllers attached -> NRE when aiming/casting curses.
+        /// Return a valid local controller matching remote player's UsingMouse flag so it NEVER returns null.
+        /// </summary>
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(GeneralInputSource), nameof(GeneralInputSource.GetLastActiveController))]
+        private static bool Prefix_GetLastActiveController(PlayerFarming playerFarming, ref Controller __result)
+        {
+            if (!IsActiveSession || playerFarming == null) return true;
+
+            Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
+            if (p0 == null) return true;
+
+            if (VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            {
+                var vim = MultiplayerManager.Instance.InputManager;
+                if (!vim.Remote.UsingMouse && p0.controllers.joystickCount > 0)
+                {
+                    __result = p0.controllers.Joysticks[0];
+                }
+                else
+                {
+                    __result = (Controller)p0.controllers.Keyboard ?? p0.controllers.Mouse ?? p0.controllers.GetLastActiveController();
+                }
+                return false;
+            }
+
+            Controller localCtrl = p0.controllers.GetLastActiveController();
+            if (localCtrl != null)
+            {
+                __result = localCtrl;
+                return false;
+            }
+            return true;
         }
 
         [HarmonyPrefix]

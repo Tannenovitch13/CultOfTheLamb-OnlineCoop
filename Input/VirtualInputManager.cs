@@ -1,9 +1,11 @@
 using System;
 using COTLOnlineCoop.Protocol;
 using COTLOnlineCoop.Sync;
+using MMBiomeGeneration;
 using Rewired;
 using Unify.Input;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace COTLOnlineCoop.Input
 {
@@ -18,6 +20,7 @@ namespace COTLOnlineCoop.Input
         private uint _queuedUpMask;
         private uint _frameDownMask;
         private uint _frameUpMask;
+        private uint _lastSeq;
 
         public float Horizontal { get; private set; }
         public float Vertical { get; private set; }
@@ -29,10 +32,21 @@ namespace COTLOnlineCoop.Input
         public Vector2 AimWorldPos { get; private set; }
         public bool HasPlayerPos { get; private set; }
         public Vector2 PlayerPos { get; private set; }
+        public float PlayerFacingAngle { get; private set; }
+        public int PlayerState { get; private set; }
+        public int SceneHash { get; private set; }
+        public bool HasRoom { get; private set; }
+        public int RoomX { get; private set; }
+        public int RoomY { get; private set; }
         public float LastReceivedTime { get; private set; }
 
         public void ApplyPacket(in InputFramePacket pkt)
         {
+            // Opus fix #4: Reject out-of-order unreliable input packets
+            if (_lastSeq != 0 && (int)(pkt.Sequence - _lastSeq) <= 0)
+                return;
+            _lastSeq = pkt.Sequence;
+
             // Synthesize edge transitions if any button changed state between packets
             uint prevHeld = _heldMask;
             uint newlyPressed = pkt.HeldMask & ~prevHeld;
@@ -52,6 +66,12 @@ namespace COTLOnlineCoop.Input
             AimWorldPos = new Vector2(pkt.AimWorldX, pkt.AimWorldY);
             HasPlayerPos = pkt.HasPlayerPos;
             PlayerPos = new Vector2(pkt.PlayerPosX, pkt.PlayerPosY);
+            PlayerFacingAngle = pkt.PlayerFacingAngle;
+            PlayerState = pkt.PlayerState;
+            SceneHash = pkt.SceneHash;
+            HasRoom = pkt.HasRoom;
+            RoomX = pkt.RoomX;
+            RoomY = pkt.RoomY;
             LastReceivedTime = Time.realtimeSinceStartup;
         }
 
@@ -86,6 +106,8 @@ namespace COTLOnlineCoop.Input
             _queuedUpMask = 0;
             _frameDownMask = 0;
             _frameUpMask = 0;
+            _lastSeq = 0;
+            HasPlayerPos = false;
             Horizontal = Vertical = SecondaryHorizontal = SecondaryVertical = UiHorizontal = UiVertical = 0f;
             UsingMouse = false;
         }
@@ -260,19 +282,31 @@ namespace COTLOnlineCoop.Input
         public InputFramePacket ConsumeLocalPacket()
         {
             bool hasPos = false;
-            float px = 0f, py = 0f;
+            float px = 0f, py = 0f, facing = 0f;
+            int pState = 0;
             var mgr = MultiplayerManager.Instance;
             if (mgr != null && PlayerFarming.players != null)
             {
                 int localIdx = mgr.Role == NetRole.Client ? 1 : 0;
                 if (localIdx < PlayerFarming.players.Count && PlayerFarming.players[localIdx] != null && PlayerFarming.players[localIdx].gameObject.activeInHierarchy)
                 {
-                    Vector3 p = PlayerFarming.players[localIdx].transform.position;
+                    PlayerFarming localPf = PlayerFarming.players[localIdx];
+                    Vector3 p = localPf.transform.position;
                     hasPos = true;
                     px = p.x;
                     py = p.y;
+                    if (localPf.state != null)
+                    {
+                        facing = localPf.state.facingAngle;
+                        pState = (int)localPf.state.CURRENT_STATE;
+                    }
                 }
             }
+
+            string curScene = SceneManager.GetActiveScene().name ?? "";
+            bool hasRoom = BiomeGenerator.Instance != null && BiomeGenerator.Instance.CurrentRoom != null;
+            int roomX = hasRoom ? BiomeGenerator.Instance.CurrentX : 0;
+            int roomY = hasRoom ? BiomeGenerator.Instance.CurrentY : 0;
 
             var pkt = new InputFramePacket
             {
@@ -291,14 +325,22 @@ namespace COTLOnlineCoop.Input
                 AimWorldY = _aimWorldPos.y,
                 HasPlayerPos = hasPos,
                 PlayerPosX = px,
-                PlayerPosY = py
+                PlayerPosY = py,
+                PlayerFacingAngle = facing,
+                PlayerState = pState,
+                SceneHash = curScene.GetHashCode(),
+                HasRoom = hasRoom,
+                RoomX = roomX,
+                RoomY = roomY
             };
             _accumDownMask = 0;
             _accumUpMask = 0;
             return pkt;
         }
 
-        public Vector2 GetRemoteAimScreenPosition()
+        public bool HasPendingEdge => _accumDownMask != 0 || _accumUpMask != 0;
+
+        public Vector2 GetRemoteAimScreenPosition(PlayerFarming remotePlayer = null)
         {
             Camera cam = GetGameplayCamera();
             if (cam == null)
@@ -306,6 +348,16 @@ namespace COTLOnlineCoop.Input
 
             Vector3 world = new Vector3(Remote.AimWorldPos.x, Remote.AimWorldPos.y, 0f);
             Vector3 screen = cam.WorldToScreenPoint(world);
+
+            // Prevent 180-degree aim inversion if remote player is off-screen behind the independent camera frustum
+            if (screen.z < 0.01f && remotePlayer != null)
+            {
+                Vector3 playerScreen = cam.WorldToScreenPoint(remotePlayer.transform.position);
+                Vector2 worldDelta = new Vector2(Remote.AimWorldPos.x - remotePlayer.transform.position.x,
+                                                 Remote.AimWorldPos.y - remotePlayer.transform.position.y);
+                return new Vector2(playerScreen.x + worldDelta.x * 50f, playerScreen.y + worldDelta.y * 50f);
+            }
+
             return new Vector2(screen.x, screen.y);
         }
 

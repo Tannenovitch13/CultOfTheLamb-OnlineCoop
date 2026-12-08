@@ -219,7 +219,7 @@ namespace COTLOnlineCoop.UI
             mgr.SyncFollowers = GUILayout.Toggle(mgr.SyncFollowers, " Adeptes & Foi");
             mgr.SyncInteractions = GUILayout.Toggle(mgr.SyncInteractions, " Interactions & Coffres");
             GUILayout.EndHorizontal();
-            mgr.FreeCameraInBase = GUILayout.Toggle(mgr.FreeCameraInBase, " Caméra centrée sur la Chèvre dans la Base (Client)");
+            mgr.IndependentCamera = GUILayout.Toggle(mgr.IndependentCamera, " Caméra indépendante sur mon personnage (recommandé en ligne)");
             GUILayout.EndVertical();
 
             GUILayout.Space(6);

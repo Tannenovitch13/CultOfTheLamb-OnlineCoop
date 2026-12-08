@@ -1,23 +1,29 @@
-# Cult of the Lamb — Co-op En Ligne (`COTLOnlineCoop` v2.2.0 — Anti-Softlock & Stabilité)
+# Cult of the Lamb — Co-op En Ligne (`COTLOnlineCoop` v2.3.0 — Revu par Claude Opus)
 
-Mise à jour majeure de fiabilisation pour une partie complète du début à la fin sans blocage ni désynchronisation :
+Correctifs complets sur les **chargements entre territoires**, la **caméra en ligne**, et le **glissement des personnages**, suivis d'une double revue de code (dont **Claude Opus**) avec correction de tous les bugs critiques et majeurs identifiés !
 
-## Améliorations & Correctifs préventifs (`v2.2.0`)
+## Ce qui est corrigé dans `v2.3.0`
 
-- **Donjons 100 % identiques sans condition de course** : la graine (`Seed`) de chaque donjon est désormais générée et envoyée par l'Hôte **avant** le chargement de la scène, puis imposée aux deux joueurs — les salles, portes, ennemis et boss sont garantis identiques même si le Client charge plus vite que l'Hôte.
-- **Anti-Alt-Tab (`Application.runInBackground = true`)** : faire Alt-Tab (Discord, navigateur, etc.) ne met plus le réseau en pause et ne provoque plus de déconnexion ou de lag.
-- **Watchdogs automatiques Anti-Softlock** :
-  - **Désync de scène** : si le Client reste dans une autre scène que l'Hôte (> 4s), resynchronisation automatique vers la scène de l'Hôte (`RequestResync`).
-  - **Désync de salle en donjon** : si le Client est dans une autre salle que l'Hôte (> 0.75s), passage automatique dans la bonne salle (`ExecuteRemoteRoomChange`).
-  - **Dialogue / Cinématique bloquée** : si l'Hôte a déjà fermé une conversation mais qu'elle reste figée chez le Client (> 2s), fermeture automatique propre.
-  - **État KO / Réanimation** : réconciliation automatique de `IsKnockedOut` entre Hôte et Client.
-  - **Menus UI jamais bloqués côté Client** : `UINavigatorNew.AllowInputOnlyFromPlayer` ne peut plus verrouiller les contrôles du Client dans un menu Tarot/Relique/Construction/Pause.
-- **Anti-accrochage obstacles pour la Chèvre** : le Client envoie sa position en plus de ses entrées, permettant à l'Hôte de débloquer automatiquement la Chèvre si elle se coince sur un coin de rocher ou d'arbre à cause de la latence.
-- **Interpolation fluide 60+ FPS des ennemis** : les ennemis côté Client sont désormais interpolés à chaque frame (plus de saccades à 20 Hz).
-- **Synchronisation des Cartes de Tarot (`TrinketManager`) et des Améliorations du Culte / Doctrines (`UpgradeSystem`)**.
-- **Boutons d'urgence dans le menu `F8`** : **« Débloquer mon personnage (Anti-Softlock / TP partenaire) »** et **« Resynchroniser monde »** côté Client.
+### 1. Chargements entre territoires & donjons (`MMTransition` / `LocationManager` / `BiomeGenerator`)
+- **Synchronisation des graines dans `BiomeGenerator.GenerateRoutine` et `BiomeGenerator.Regenerate`** : fonctionne aussi bien sur l'entrée en donjon que sur les étages suivants (donjons 100 % identiques entre Hôte et Client).
+- **Sous-territoires intérieurs synchronisés (`LocationManager.ActivateLocation`)** : entrer dans le Temple (`Church`), la Cabane de Ratau, le Phare ou les boutiques de Woolhaven charge le même intérieur chez le Client (avec file d'attente `PendingLocation` si la scène finit encore son chargement).
+- **Transitions `MMTransition` fiabilisées** :
+  - Diffusion dans `LoadScene()` **après** l'exécution du `CallBack` (les sauvegardes et variables de territoire sont toujours à jour).
+  - Réinitialisation propre (`SafeResetTransition`) sans NRE et sans bloquer `cFadeOut` pour les transitions suivantes ; attente propre de la fin de `BufferScene` avant de charger la nouvelle scène.
+  - Fermeture automatique des menus ouverts côté Client avant la transition, initialisation complète (`OnLoadComplete` + `ForceDifficulty`) au premier chargement, et `TransitionResume` sécurisé (n'affiche jamais un donjon avant la fin de génération).
+
+### 2. Caméra en ligne indépendante (activée par défaut pour l'Hôte et le Client)
+- **Hôte = caméra centrée sur l'Agneau**, **Client = caméra centrée sur la Chèvre** (sans tiraillement ni dézoom sauvage, avec option dans `F8` pour revenir en caméra partagée si souhaité).
+- **`CameraFollowTarget.PlayerState` corrigé côté Client** : le `Look` de caméra suit désormais bien la direction de la Chèvre (et plus celle de l'Agneau).
+- **Isolation complète** : `CameraFollowTarget.AddTarget` ignore l'autre joueur, `PlayerSpells` du joueur distant ne réinitialise plus l'offset de caméra local (`Finalizer`), les `CoopBlockers` invisibles sont désactivés en caméra indépendante, et la visée souris hors-champ ne s'inverse plus à 180°.
+
+### 3. Fin du glissement (« mon pote glisse ») & fluidité des animations
+- **Postfix sur `PlayerController.Update()`** (exécuté juste avant `SimpleSpineAnimator.Update()`) : empêche `PlayerController` d'écraser `CURRENT_STATE = Idle` et `Spine.AnimationState.TimeScale = 0` pendant les déplacements distants, normalise `facingAngle` sur `[0, 360)`, et restaure proprement l'animation de course après les animations spéciales.
+- **Autorité unique pour la position de la Chèvre** (plus de va-et-vient / ping-pong entre Hôte et Client).
+- **Protection anti-téléportation inter-scène / inter-salle** et rejet des paquets d'entrées hors-ordre (`Sequence`).
+- **Correction NRE sur les Malédictions de la Chèvre** (`GeneralInputSource.GetLastActiveController`) et validation `TypeHash` des ennemis après `Health.team2.Shuffle()`.
 
 ## Mise à jour
 
-- **Auto-Updater actif** : si vous êtes en `v2.1.0+`, la `v2.2.0` se télécharge et s'installe automatiquement au lancement (puis relancez le jeu).
-- **Installation manuelle** : extrayez **`COTLOnlineCoop-v2.2.0-Complete-WithBepInEx.zip`** (ou **`ModOnly.zip`**) dans `...\steamapps\common\Cult of the Lamb\`.
+- **Auto-Updater actif** : si vous êtes en `v2.1.0+`, la `v2.3.0` se télécharge et s'installe automatiquement au lancement (puis relancez le jeu).
+- **Installation manuelle** : extrayez **`COTLOnlineCoop-v2.3.0-Complete-WithBepInEx.zip`** (ou **`ModOnly.zip`**) dans `...\steamapps\common\Cult of the Lamb\`.
