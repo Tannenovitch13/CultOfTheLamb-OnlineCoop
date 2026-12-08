@@ -15,7 +15,7 @@ namespace COTLOnlineCoop
     {
         public const string PluginGuid = "com.cotl.onlinecoop";
         public const string PluginName = "Cult of the Lamb Online Co-op";
-        public const string PluginVersion = "2.4.0";
+        public const string PluginVersion = "2.5.0";
 
         public static ManualLogSource Log { get; private set; }
         public static ConfigEntry<KeyCode> ToggleMenuKey { get; private set; }

@@ -114,6 +114,78 @@ namespace COTLOnlineCoop.Network
         }
 
         /// <summary>
+        /// Computes directed IPv4 broadcast endpoints for all active LAN & VPN interfaces
+        /// (plus 255.255.255.255) so UDP auto-discovery reaches LAN, Radmin VPN, Hamachi, etc.
+        /// </summary>
+        public static List<IPEndPoint> GetBroadcastEndpoints(int port)
+        {
+            var endpoints = new List<IPEndPoint>();
+            var seen = new HashSet<string>();
+
+            void TryAdd(IPAddress addr)
+            {
+                if (addr == null) return;
+                string key = addr.ToString();
+                if (seen.Add(key))
+                {
+                    endpoints.Add(new IPEndPoint(addr, port));
+                }
+            }
+
+            TryAdd(IPAddress.Broadcast);
+
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up)
+                        continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                        continue;
+
+                    string nameLower = (ni.Name + " " + ni.Description).ToLowerInvariant();
+                    bool isKnownVpn = nameLower.Contains("radmin") || nameLower.Contains("hamachi") ||
+                                      nameLower.Contains("tailscale") || nameLower.Contains("zerotier") ||
+                                      nameLower.Contains("wireguard") || nameLower.Contains("openvpn");
+                    if (!isKnownVpn && (nameLower.Contains("vethernet") || nameLower.Contains("wsl") ||
+                                        nameLower.Contains("hyper-v") || nameLower.Contains("docker") ||
+                                        nameLower.Contains("virtualbox") || nameLower.Contains("vmware")))
+                    {
+                        continue;
+                    }
+
+                    foreach (UnicastIPAddressInformation uni in ni.GetIPProperties().UnicastAddresses)
+                    {
+                        if (uni.Address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(uni.Address))
+                            continue;
+                        if (uni.Address.ToString().StartsWith("169.254."))
+                            continue;
+
+                        try
+                        {
+                            byte[] ipBytes = uni.Address.GetAddressBytes();
+                            byte[] maskBytes = uni.IPv4Mask?.GetAddressBytes();
+                            if (ipBytes.Length == 4 && maskBytes != null && maskBytes.Length == 4)
+                            {
+                                byte[] bcast = new byte[4];
+                                for (int i = 0; i < 4; i++)
+                                {
+                                    bcast[i] = (byte)(ipBytes[i] | ~maskBytes[i]);
+                                }
+                                TryAdd(new IPAddress(bcast));
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+
+            return endpoints;
+        }
+
+        /// <summary>
         /// Fetches the host's public IPv4 address via lightweight plain-text HTTP endpoints.
         /// </summary>
         public static string FetchPublicIpv4()

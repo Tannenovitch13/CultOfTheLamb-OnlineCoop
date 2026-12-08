@@ -33,6 +33,7 @@ namespace COTLOnlineCoop.Sync
 
         public SteamP2PTransport SteamTransport { get; private set; }
         public TcpTransport TcpTransport { get; private set; }
+        public LobbyDiscovery Discovery { get; private set; }
         public INetworkTransport ActiveTransport => SelectedTransport == TransportKind.SteamP2P
             ? (INetworkTransport)SteamTransport
             : TcpTransport;
@@ -43,6 +44,10 @@ namespace COTLOnlineCoop.Sync
         public bool IsSessionActive => ActiveTransport != null && ActiveTransport.IsActive && Role != NetRole.None;
         public bool IsConnectedSession => ActiveTransport != null && ActiveTransport.IsConnected && Role != NetRole.None;
         public bool IsOverlayBlockingGameplay { get; set; }
+        public bool AutoJoinDiscoveredLobby { get; set; }
+        private float _autoJoinCooldownUntil;
+        private string _lastLobbyMetaScene = "";
+        private bool _lastLobbyMetaFull;
 
         public bool IndependentCamera { get; set; } = true;
         public bool SyncEnemies { get; set; } = true;
@@ -134,6 +139,7 @@ namespace COTLOnlineCoop.Sync
 
             SteamTransport = new SteamP2PTransport();
             TcpTransport = new TcpTransport();
+            Discovery = new LobbyDiscovery();
             FullSync = new FullWorldSync(this);
             FullSync.WireStaticEvents();
 
@@ -158,6 +164,7 @@ namespace COTLOnlineCoop.Sync
             SceneManager.sceneLoaded -= OnSceneLoaded;
             BiomeGenerator.OnBiomeChangeRoom -= OnBiomeRoomChanged;
             FullSync?.UnwireStaticEvents();
+            Discovery?.Dispose();
             SteamTransport?.Dispose();
             TcpTransport?.Dispose();
         }
@@ -471,10 +478,25 @@ namespace COTLOnlineCoop.Sync
             AddLog($"Tentative de connexion ({kind}) vers {targetArg}...");
         }
 
+        public void JoinDiscoveredLobby(DiscoveredLobby lobby)
+        {
+            if (lobby == null) return;
+            AutoJoinDiscoveredLobby = false;
+            AddLog($"Auto-Discovery : connexion au salon de {lobby.HostName} ({lobby.SourceLabel})...");
+            JoinGame(lobby.Transport, lobby.TargetAddress);
+        }
+
+        public void RefreshDiscoveredLobbies()
+        {
+            Discovery?.RefreshNow(SteamTransport != null ? SteamTransport.LobbyId : CSteamID.Nil);
+        }
+
         public void StopSession()
         {
             NetRole previousRole = Role;
             Role = NetRole.None;
+            AutoJoinDiscoveredLobby = false;
+            _autoJoinCooldownUntil = Time.realtimeSinceStartup + 5.0f;
             ClientWorldLoaded = false;
             _clientHasCompletedInitialLoad = false;
             _hasWorldState = false;
@@ -791,6 +813,41 @@ namespace COTLOnlineCoop.Sync
             if (SelectedTransport == TransportKind.DirectTcp)
             {
                 TcpTransport?.Poll();
+            }
+
+            // Lobby Auto-Discovery: Host announces LAN/VPN UDP & updates Steam metadata; Client scans Steam Friends + LAN/VPN
+            if (Discovery != null)
+            {
+                string curScene = SceneManager.GetActiveScene().name ?? "";
+                bool isHostTcp = Role == NetRole.Host && SelectedTransport == TransportKind.DirectTcp && TcpTransport != null && TcpTransport.IsActive;
+                Discovery.SetHostAnnounceState(
+                    isHostTcp,
+                    GetLocalPlayerName(),
+                    TcpTransport != null ? TcpTransport.ListeningPort : 7777,
+                    curScene,
+                    IsConnectedSession);
+
+                if (Role == NetRole.Host && SelectedTransport == TransportKind.SteamP2P && SteamTransport != null && SteamTransport.IsActive)
+                {
+                    if (curScene != _lastLobbyMetaScene || IsConnectedSession != _lastLobbyMetaFull)
+                    {
+                        _lastLobbyMetaScene = curScene;
+                        _lastLobbyMetaFull = IsConnectedSession;
+                        SteamTransport.UpdateLobbyMetadata(curScene, IsConnectedSession);
+                    }
+                }
+
+                CSteamID ownLobby = SteamTransport != null ? SteamTransport.LobbyId : CSteamID.Nil;
+                Discovery.Poll(
+                    Time.unscaledDeltaTime,
+                    IsSessionActive,
+                    IsOverlayBlockingGameplay || AutoJoinDiscoveredLobby,
+                    ownLobby);
+
+                if (AutoJoinDiscoveredLobby && !IsSessionActive && Time.realtimeSinceStartup >= _autoJoinCooldownUntil)
+                {
+                    TryAutoJoinDiscoveredLobby();
+                }
             }
 
             if (!IsConnectedSession)
@@ -1111,6 +1168,33 @@ namespace COTLOnlineCoop.Sync
             return s == StateMachine.State.Moving ||
                    s == StateMachine.State.Moving_Winter ||
                    s == StateMachine.State.Moving_CarryingBody;
+        }
+
+        private void TryAutoJoinDiscoveredLobby()
+        {
+            if (Discovery == null || Discovery.Lobbies.Count == 0)
+                return;
+
+            DiscoveredLobby best = null;
+            for (int i = 0; i < Discovery.Lobbies.Count; i++)
+            {
+                DiscoveredLobby candidate = Discovery.Lobbies[i];
+                if (candidate == null || candidate.IsFull) continue;
+                if (candidate.Transport == SelectedTransport)
+                {
+                    best = candidate;
+                    break;
+                }
+                if (best == null)
+                {
+                    best = candidate;
+                }
+            }
+
+            if (best != null)
+            {
+                JoinDiscoveredLobby(best);
+            }
         }
 
         private void UpdatePlayerKeyboardFlags()

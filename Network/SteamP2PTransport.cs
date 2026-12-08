@@ -156,8 +156,24 @@ namespace COTLOnlineCoop.Network
             _lobbyId = new CSteamID(param.m_ulSteamIDLobby);
             SteamMatchmaking.SetLobbyData(_lobbyId, "cotl_coop_mod", Plugin.PluginVersion);
             SteamMatchmaking.SetLobbyData(_lobbyId, "host_name", SteamFriends.GetPersonaName());
+            SteamMatchmaking.SetLobbyData(_lobbyId, "scene", UnityEngine.SceneManagement.SceneManager.GetActiveScene().name ?? "");
+            SteamMatchmaking.SetLobbyData(_lobbyId, "is_full", "0");
             SetStatus($"Lobby Steam prêt ! ID: {_lobbyId.m_SteamID}");
             Plugin.Log.LogInfo($"[SteamP2P] Created lobby {_lobbyId.m_SteamID}");
+        }
+
+        public void UpdateLobbyMetadata(string sceneName, bool isFull)
+        {
+            if (!IsActive || !IsHost || !_lobbyId.IsValid() || !IsSteamAvailable())
+                return;
+
+            try
+            {
+                if (!string.IsNullOrEmpty(sceneName))
+                    SteamMatchmaking.SetLobbyData(_lobbyId, "scene", sceneName);
+                SteamMatchmaking.SetLobbyData(_lobbyId, "is_full", isFull ? "1" : "0");
+            }
+            catch { }
         }
 
         private void OnLobbyEntered(LobbyEnter_t param)

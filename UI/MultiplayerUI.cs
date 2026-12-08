@@ -10,8 +10,9 @@ namespace COTLOnlineCoop.UI
     public sealed class MultiplayerUI : MonoBehaviour
     {
         private bool _menuOpen;
-        private Rect _windowRect = new Rect(40f, 40f, 490f, 675f);
+        private Rect _windowRect = new Rect(40f, 25f, 510f, 725f);
         private Vector2 _logScroll = Vector2.zero;
+        private Vector2 _lobbyScroll = Vector2.zero;
 
         private string _steamLobbyInput = "";
         private string _tcpPortInput = "7777";
@@ -37,6 +38,7 @@ namespace COTLOnlineCoop.UI
                 {
                     Cursor.visible = true;
                     Cursor.lockState = CursorLockMode.None;
+                    MultiplayerManager.Instance?.RefreshDiscoveredLobbies();
                 }
             }
 
@@ -118,6 +120,17 @@ namespace COTLOnlineCoop.UI
             else
             {
                 badgeText = $"Co-op En Ligne v{Plugin.PluginVersion} [{keyName}]";
+                int openLobbies = mgr.Discovery != null ? mgr.Discovery.OpenLobbyCount : 0;
+                if (openLobbies > 0)
+                {
+                    badgeText += openLobbies == 1
+                        ? " | 1 salon détecté !"
+                        : $" | {openLobbies} salons détectés !";
+                }
+                else if (mgr.AutoJoinDiscoveredLobby)
+                {
+                    badgeText += " | Auto-Join actif...";
+                }
             }
 
             var updater = AutoUpdater.Instance;
@@ -261,6 +274,10 @@ namespace COTLOnlineCoop.UI
 
         private void DrawDisconnectedControls(MultiplayerManager mgr)
         {
+            // Auto-Discovery panel (Steam Friends + LAN / VPN UDP)
+            DrawAutoDiscoveryPanel(mgr);
+            GUILayout.Space(4);
+
             if (mgr.SelectedTransport == TransportKind.SteamP2P)
             {
                 // Host Steam
@@ -317,6 +334,64 @@ namespace COTLOnlineCoop.UI
                 GUILayout.EndHorizontal();
                 GUILayout.EndVertical();
             }
+        }
+
+        private void DrawAutoDiscoveryPanel(MultiplayerManager mgr)
+        {
+            GUILayout.BeginVertical(_boxStyle);
+            GUILayout.BeginHorizontal();
+            int count = mgr.Discovery != null ? mgr.Discovery.Lobbies.Count : 0;
+            GUILayout.Label($"Salons détectés (Auto-Discovery) — {count}", _headerStyle);
+            GUILayout.FlexibleSpace();
+            if (GUILayout.Button("Actualiser", GUILayout.Width(84), GUILayout.Height(22)))
+            {
+                mgr.RefreshDiscoveredLobbies();
+            }
+            GUILayout.EndHorizontal();
+
+            mgr.AutoJoinDiscoveredLobby = GUILayout.Toggle(
+                mgr.AutoJoinDiscoveredLobby,
+                " Rejoindre automatiquement le 1er salon ouvert (Auto-Join)");
+
+            if (mgr.Discovery == null || mgr.Discovery.Lobbies.Count == 0)
+            {
+                Color prev = GUI.color;
+                GUI.color = new Color(0.8f, 0.8f, 0.8f);
+                GUILayout.Label("Recherche auto sur Steam (Amis) & LAN / Radmin / Hamachi (UDP 17778)...");
+                GUI.color = prev;
+            }
+            else
+            {
+                _lobbyScroll = GUILayout.BeginScrollView(_lobbyScroll, GUILayout.Height(Mathf.Min(100f, count * 34f + 8f)));
+                for (int i = 0; i < mgr.Discovery.Lobbies.Count; i++)
+                {
+                    var lobby = mgr.Discovery.Lobbies[i];
+                    GUILayout.BeginHorizontal();
+                    string info = $"[{lobby.SourceLabel}] {lobby.HostName} — {lobby.SceneName} (v{lobby.Version})";
+                    GUILayout.Label(info);
+                    GUILayout.FlexibleSpace();
+
+                    if (lobby.IsFull)
+                    {
+                        GUI.enabled = false;
+                        GUILayout.Button("Complet (2/2)", GUILayout.Width(96), GUILayout.Height(24));
+                        GUI.enabled = true;
+                    }
+                    else
+                    {
+                        GUI.backgroundColor = new Color(0.25f, 0.78f, 0.35f);
+                        if (GUILayout.Button("Rejoindre", GUILayout.Width(96), GUILayout.Height(24)))
+                        {
+                            mgr.JoinDiscoveredLobby(lobby);
+                        }
+                        GUI.backgroundColor = Color.white;
+                    }
+                    GUILayout.EndHorizontal();
+                }
+                GUILayout.EndScrollView();
+            }
+
+            GUILayout.EndVertical();
         }
 
         private void DrawActiveSessionControls(MultiplayerManager mgr)
