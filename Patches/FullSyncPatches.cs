@@ -235,10 +235,16 @@ namespace COTLOnlineCoop.Patches
             StateMachine sm = __instance != null ? __instance.GetComponent<StateMachine>() : null;
             PlayerFarming pf = sm != null ? sm.GetComponent<PlayerFarming>() : null;
 
+            // CRITICAL: Never let the REMOTE player's character open a personal menu (build, kitchen,
+            // follower wheel, shop, wardrobe, etc.) on the LOCAL player's screen!
+            if (pf != null && Input.VirtualInputManager.IsRemoteControlledPlayer(pf) && FullWorldSync.IsPersonalMenuInteraction(interaction))
+            {
+                return false;
+            }
+
             if (IsHost)
             {
-                // Host broadcasts Lamb's interactions (player 0) to Client so Client sees Lamb chop/mine/open chests.
-                // (Goat's interactions already run locally on Client and sync back via StructureEvent/PickupSpawn.)
+                // Host broadcasts Lamb's important/shared interactions (player 0) to Client.
                 if (pf == null || pf.isLamb)
                 {
                     Sync.BroadcastInteraction(interaction, sm);
@@ -248,8 +254,8 @@ namespace COTLOnlineCoop.Patches
 
             if (IsClient)
             {
-                // Allow Client's local Goat (players[1]) to freely chop trees, mine rocks, open Build Menu, and interact!
-                // Also relay Goat's world interaction directly to Host so Host mirrors it even with slight position offset.
+                // Allow Client's local Goat (players[1]) to chop trees, mine rocks, open personal menus locally, and interact.
+                // Relay only important/shared interactions to Host (personal menus stay local; results sync via StructureEvent).
                 if (pf != null && !pf.isLamb)
                 {
                     Sync.BroadcastInteraction(interaction, sm);

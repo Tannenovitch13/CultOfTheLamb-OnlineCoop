@@ -20,9 +20,17 @@ namespace COTLOnlineCoop.Patches
         private static bool IsActiveSession => MultiplayerManager.Instance != null && MultiplayerManager.Instance.IsConnectedSession;
         private static bool IsUiBlockingInput => MultiplayerManager.Instance != null && MultiplayerManager.Instance.IsOverlayBlockingGameplay;
 
+        private static bool IsMenuOnlyAction(int actionId)
+        {
+            // Never let the remote player open Pause, Inventory/Cult Menu, Quest tracker, or hijack UI menus!
+            return actionId == 17 || actionId == 26 || actionId == 31 ||
+                   actionId == 34 || actionId == 35 || actionId == 38 || actionId == 39 ||
+                   actionId == 43 || actionId == 44 || actionId == 51 || actionId == 56 ||
+                   actionId == 69 || actionId == 70;
+        }
+
         private static bool IsLocalUiAction(int actionId)
         {
-            // UI & Build placement actions should always use the local player's own keyboard/gamepad when a menu or build mode is open
             if (actionId == 51 || actionId == 69 || actionId == 70)
                 return true;
 
@@ -49,14 +57,14 @@ namespace COTLOnlineCoop.Patches
                 // For global queries (like dialogue advance), combine local Player 0 + remote
                 Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
                 bool local = !IsUiBlockingInput && p0 != null && p0.GetButtonDown(button);
-                bool remote = button != 17 && button != 26 && vim.Remote.GetButtonDown(button);
+                bool remote = !IsMenuOnlyAction(button) && vim.Remote.GetButtonDown(button);
                 __result = local || remote;
                 return false;
             }
 
             if (!IsLocalUiAction(button) && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
             {
-                __result = vim.Remote.GetButtonDown(button);
+                __result = !IsMenuOnlyAction(button) && vim.Remote.GetButtonDown(button);
                 return false;
             }
 
@@ -83,14 +91,14 @@ namespace COTLOnlineCoop.Patches
             {
                 Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
                 bool local = !IsUiBlockingInput && p0 != null && p0.GetButton(button);
-                bool remote = button != 17 && button != 26 && vim.Remote.GetButtonHeld(button);
+                bool remote = !IsMenuOnlyAction(button) && vim.Remote.GetButtonHeld(button);
                 __result = local || remote;
                 return false;
             }
 
             if (!IsLocalUiAction(button) && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
             {
-                __result = vim.Remote.GetButtonHeld(button);
+                __result = !IsMenuOnlyAction(button) && vim.Remote.GetButtonHeld(button);
                 return false;
             }
 
@@ -116,14 +124,14 @@ namespace COTLOnlineCoop.Patches
             {
                 Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
                 bool local = !IsUiBlockingInput && p0 != null && p0.GetButtonUp(button);
-                bool remote = button != 17 && button != 26 && vim.Remote.GetButtonUp(button);
+                bool remote = !IsMenuOnlyAction(button) && vim.Remote.GetButtonUp(button);
                 __result = local || remote;
                 return false;
             }
 
             if (!IsLocalUiAction(button) && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
             {
-                __result = vim.Remote.GetButtonUp(button);
+                __result = !IsMenuOnlyAction(button) && vim.Remote.GetButtonUp(button);
                 return false;
             }
 
@@ -154,13 +162,13 @@ namespace COTLOnlineCoop.Patches
                     __result = local;
                     return false;
                 }
-                __result = vim.Remote.GetAxis(axis);
+                __result = IsMenuOnlyAction(axis) ? 0f : vim.Remote.GetAxis(axis);
                 return false;
             }
 
             if (!IsLocalUiAction(axis) && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
             {
-                __result = vim.Remote.GetAxis(axis);
+                __result = IsMenuOnlyAction(axis) ? 0f : vim.Remote.GetAxis(axis);
                 return false;
             }
 

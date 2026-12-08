@@ -1080,13 +1080,75 @@ namespace COTLOnlineCoop.Sync
 
         #region 7. World Interactions, Conversations & Crusade Map
 
+        /// <summary>
+        /// Returns true for personal/UI-menu interactions (build menu, cooking, follower wheel,
+        /// shops, wardrobe, refinery, missionary, etc.) that should NEVER pop open a menu on
+        /// the other player's screen. Important shared interactions (doors, portals, chests,
+        /// revives, bosses, temple rituals, woodcutting, mining, combat loot) return false.
+        /// </summary>
+        public static bool IsPersonalMenuInteraction(Interaction interaction)
+        {
+            if (interaction == null) return false;
+            string name = interaction.GetType().Name;
+
+            // Always allow important shared world/combat/story interactions
+            if (name.IndexOf("Door", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Portal", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Teleport", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Elevator", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("CoopRevive", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Chest", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Weapon", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Curse", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Relic", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Tarot", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Heart", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Woodcutting", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Berries", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Weed", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Poop", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("Stump", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("TempleAltar", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("FinalBoss", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("DeathCat", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("DungeonKey", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("EntranceShrine", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("EndlessMode", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                name.IndexOf("SimpleConversation", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return false;
+            }
+
+            // Personal / menu-opening interactions (keep local to the player who triggered them!)
+            string[] personalKeywords = new[]
+            {
+                "PlacementRegion", "UpgradeBuilding", "Builder", "ChangeTool",
+                "Cook", "Cauldron", "Kitchen", "Pub", "Brew", "Refinery", "Tailor",
+                "Wardrobe", "Outfit", "Apothecary", "Furnace", "Silo", "FoodStorage",
+                "Compost", "Outhouse", "FarmPlotSign", "FollowerInteraction", "Follower",
+                "DwellingAssign", "Bed", "Grave", "Crypt", "Morgue", "Confession",
+                "Missionary", "HealingBay", "Mating", "Daycare", "DemonSummoner",
+                "Reindoctrinate", "DevotionShop", "CrownShrine", "CrownStatue",
+                "Shop", "Ranch", "Drum", "Flockade", "Knucklebones", "Fishing",
+                "Book", "CatLore", "SignPost", "DonationBox", "Doctrine"
+            };
+
+            for (int i = 0; i < personalKeywords.Length; i++)
+            {
+                if (name.IndexOf(personalKeywords[i], StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+            }
+
+            return false;
+        }
+
         public void BroadcastInteraction(Interaction interaction, StateMachine state)
         {
             if (interaction == null || !_mgr.IsConnectedSession || IsApplyingRemoteInteraction)
                 return;
 
-            // Do not broadcast opening the Build Menu to the other player's screen — structures themselves sync via StructureEvent!
-            if (interaction is Interaction_PlacementRegion)
+            // Never pop personal menus (build, cook, follower wheel, shops, etc.) on the other player's screen!
+            if (IsPersonalMenuInteraction(interaction))
                 return;
 
             PlayerFarming pf = state != null ? state.GetComponent<PlayerFarming>() : null;
