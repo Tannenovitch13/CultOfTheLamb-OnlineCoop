@@ -3,6 +3,7 @@ using BepInEx.Configuration;
 using BepInEx.Logging;
 using COTLOnlineCoop.Sync;
 using COTLOnlineCoop.UI;
+using COTLOnlineCoop.Updater;
 using HarmonyLib;
 using UnityEngine;
 
@@ -13,10 +14,12 @@ namespace COTLOnlineCoop
     {
         public const string PluginGuid = "com.cotl.onlinecoop";
         public const string PluginName = "Cult of the Lamb Online Co-op";
-        public const string PluginVersion = "2.0.1";
+        public const string PluginVersion = "2.1.0";
 
         public static ManualLogSource Log { get; private set; }
         public static ConfigEntry<KeyCode> ToggleMenuKey { get; private set; }
+        public static ConfigEntry<bool> AutoCheckUpdates { get; private set; }
+        public static ConfigEntry<bool> AutoInstallUpdates { get; private set; }
 
         private Harmony _harmony;
 
@@ -29,6 +32,20 @@ namespace COTLOnlineCoop
                 KeyCode.F8,
                 "Touche pour ouvrir ou fermer le menu Co-op En Ligne.");
 
+            AutoCheckUpdates = Config.Bind(
+                "MisesAJour",
+                "AutoCheckUpdates",
+                true,
+                "Vérifier automatiquement les nouvelles versions sur GitHub au lancement du jeu.");
+
+            AutoInstallUpdates = Config.Bind(
+                "MisesAJour",
+                "AutoInstallUpdates",
+                true,
+                "Télécharger et installer automatiquement les mises à jour (activées au prochain lancement).");
+
+            AutoUpdater.Instance.CleanupPreviousBackup();
+
             _harmony = new Harmony(PluginGuid);
             _harmony.PatchAll();
 
@@ -37,6 +54,11 @@ namespace COTLOnlineCoop
             hostObj.hideFlags = HideFlags.HideAndDontSave;
             hostObj.AddComponent<MultiplayerManager>();
             hostObj.AddComponent<MultiplayerUI>();
+
+            if (AutoCheckUpdates.Value)
+            {
+                AutoUpdater.Instance.CheckForUpdatesAsync(AutoInstallUpdates.Value);
+            }
 
             Log.LogInfo($"{PluginName} v{PluginVersion} chargé avec succès ! Appuyez sur {ToggleMenuKey.Value} en jeu.");
         }

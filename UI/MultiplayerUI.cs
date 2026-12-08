@@ -1,6 +1,7 @@
 using System;
 using COTLOnlineCoop.Network;
 using COTLOnlineCoop.Sync;
+using COTLOnlineCoop.Updater;
 using UnityEngine;
 using UnityEngine.SceneManagement;
 
@@ -9,7 +10,7 @@ namespace COTLOnlineCoop.UI
     public sealed class MultiplayerUI : MonoBehaviour
     {
         private bool _menuOpen;
-        private Rect _windowRect = new Rect(40f, 40f, 480f, 620f);
+        private Rect _windowRect = new Rect(40f, 40f, 490f, 675f);
         private Vector2 _logScroll = Vector2.zero;
 
         private string _steamLobbyInput = "";
@@ -116,10 +117,20 @@ namespace COTLOnlineCoop.UI
             }
             else
             {
-                badgeText = $"Co-op En Ligne [{keyName}]";
+                badgeText = $"Co-op En Ligne v{Plugin.PluginVersion} [{keyName}]";
             }
 
-            GUI.Box(new Rect(10f, 10f, Mathf.Min(480f, badgeText.Length * 7.8f + 24f), 26f), badgeText, _badgeStyle);
+            var updater = AutoUpdater.Instance;
+            if (updater.State == UpdateState.InstalledRestartRequired)
+            {
+                badgeText += $" | MAJ v{updater.LatestVersion} prête (relancer)";
+            }
+            else if (updater.State == UpdateState.UpdateAvailable)
+            {
+                badgeText += $" | MAJ v{updater.LatestVersion} dispo !";
+            }
+
+            GUI.Box(new Rect(10f, 10f, Mathf.Min(640f, badgeText.Length * 7.6f + 24f), 26f), badgeText, _badgeStyle);
 
             if (!_menuOpen)
                 return;
@@ -233,6 +244,9 @@ namespace COTLOnlineCoop.UI
             }
             GUILayout.EndHorizontal();
             GUILayout.EndVertical();
+
+            GUILayout.Space(6);
+            DrawUpdaterPanel();
 
             GUILayout.Space(4);
             if (GUILayout.Button("Fermer le menu (F8)", GUILayout.Height(24)))
@@ -415,6 +429,72 @@ namespace COTLOnlineCoop.UI
                 mgr.StopSession();
             }
             GUI.backgroundColor = Color.white;
+            GUILayout.EndVertical();
+        }
+
+        private void DrawUpdaterPanel()
+        {
+            var updater = AutoUpdater.Instance;
+            GUILayout.BeginVertical(_boxStyle);
+
+            GUILayout.BeginHorizontal();
+            GUILayout.Label($"Auto-Updater (v{Plugin.PluginVersion})", _headerStyle);
+            GUILayout.FlexibleSpace();
+            if (Plugin.AutoInstallUpdates != null)
+            {
+                bool autoInst = GUILayout.Toggle(Plugin.AutoInstallUpdates.Value, " Auto-install");
+                if (autoInst != Plugin.AutoInstallUpdates.Value)
+                {
+                    Plugin.AutoInstallUpdates.Value = autoInst;
+                }
+            }
+            GUILayout.EndHorizontal();
+
+            Color prevColor = GUI.color;
+            if (updater.State == UpdateState.InstalledRestartRequired || updater.State == UpdateState.UpToDate)
+                GUI.color = new Color(0.55f, 1f, 0.6f);
+            else if (updater.State == UpdateState.UpdateAvailable || updater.State == UpdateState.Downloading)
+                GUI.color = new Color(1f, 0.88f, 0.45f);
+            else if (updater.State == UpdateState.Error)
+                GUI.color = new Color(1f, 0.55f, 0.55f);
+
+            string status = string.IsNullOrEmpty(updater.StatusMessage) ? "Prêt" : updater.StatusMessage;
+            GUILayout.Label(status);
+            GUI.color = prevColor;
+
+            GUILayout.BeginHorizontal();
+            GUI.enabled = updater.State != UpdateState.Checking && updater.State != UpdateState.Downloading;
+            if (GUILayout.Button("Vérifier MAJ", GUILayout.Height(24)))
+            {
+                updater.CheckForUpdatesAsync(Plugin.AutoInstallUpdates != null && Plugin.AutoInstallUpdates.Value);
+            }
+            GUI.enabled = true;
+
+            if (updater.State == UpdateState.UpdateAvailable && !string.IsNullOrEmpty(updater.DownloadUrl))
+            {
+                GUI.backgroundColor = new Color(0.25f, 0.75f, 0.35f);
+                if (GUILayout.Button($"Installer v{updater.LatestVersion}", GUILayout.Height(24)))
+                {
+                    updater.DownloadAndInstallAsync();
+                }
+                GUI.backgroundColor = Color.white;
+            }
+            else if (updater.State == UpdateState.InstalledRestartRequired)
+            {
+                GUI.backgroundColor = new Color(0.25f, 0.75f, 0.35f);
+                if (GUILayout.Button("Quitter pour appliquer", GUILayout.Height(24)))
+                {
+                    Application.Quit();
+                }
+                GUI.backgroundColor = Color.white;
+            }
+
+            if (GUILayout.Button("GitHub", GUILayout.Width(72), GUILayout.Height(24)))
+            {
+                Application.OpenURL(updater.ReleasePageUrl);
+            }
+            GUILayout.EndHorizontal();
+
             GUILayout.EndVertical();
         }
     }
