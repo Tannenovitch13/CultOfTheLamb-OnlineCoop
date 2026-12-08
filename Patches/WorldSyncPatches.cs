@@ -41,7 +41,7 @@ namespace COTLOnlineCoop.Patches
         [HarmonyPatch(typeof(SaveAndLoad), nameof(SaveAndLoad.Save), new Type[0])]
         private static bool Prefix_SaveNoArgs()
         {
-            if (IsClient) return false;
+            if (IsClient || Testing.AutoTestBot.IsRunning) return false;
             return true;
         }
 
@@ -49,7 +49,7 @@ namespace COTLOnlineCoop.Patches
         [HarmonyPatch(typeof(SaveAndLoad), nameof(SaveAndLoad.Save), new Type[] { typeof(string) })]
         private static bool Prefix_SaveWithFilename()
         {
-            if (IsClient) return false;
+            if (IsClient || Testing.AutoTestBot.IsRunning) return false;
             return true;
         }
 
@@ -244,7 +244,10 @@ namespace COTLOnlineCoop.Patches
         private static bool Prefix_ChangeRoomXY(int X, int Y)
         {
             if (IsClient && !Mgr.IsApplyingRemoteRoomChange)
+            {
+                Mgr.OnClientRoomChangeSuppressed();
                 return false;
+            }
             return true;
         }
 
@@ -263,7 +266,10 @@ namespace COTLOnlineCoop.Patches
         private static bool Prefix_ChangeRoomDir(Vector2Int Direction)
         {
             if (IsClient && !Mgr.IsApplyingRemoteRoomChange)
+            {
+                Mgr.OnClientRoomChangeSuppressed();
                 return false;
+            }
             return true;
         }
 

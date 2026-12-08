@@ -172,6 +172,12 @@ namespace COTLOnlineCoop.Patches
                 return false;
             }
 
+            if (Testing.AutoTestBot.IsRunning)
+            {
+                if (axis == 1) { __result = Testing.AutoTestBot.BotSyntheticAxis.x; return false; }
+                if (axis == 0) { __result = Testing.AutoTestBot.BotSyntheticAxis.y; return false; }
+            }
+
             Player localPlayer = VirtualInputManager.GetLocalRewiredPlayer();
             __result = localPlayer != null ? localPlayer.GetAxis(axis) : 0f;
             return false;

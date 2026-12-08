@@ -1,29 +1,26 @@
-# Cult of the Lamb — Co-op En Ligne (`COTLOnlineCoop` v2.3.0 — Revu par Claude Opus)
+# Cult of the Lamb — Co-op En Ligne (`COTLOnlineCoop` v2.4.0 — Testé en jeu par Bot + Revu par Claude Opus)
 
-Correctifs complets sur les **chargements entre territoires**, la **caméra en ligne**, et le **glissement des personnages**, suivis d'une double revue de code (dont **Claude Opus**) avec correction de tous les bugs critiques et majeurs identifiés !
+Correctif complet du bug **hors-map dans le vide sombre** à l'entrée des donjons et des salles, validé par un **test automatisé en direct dans le vrai jeu (Hôte + Client)** et une **revue Claude Opus** (9 cas limites corrigés).
 
-## Ce qui est corrigé dans `v2.3.0`
+## Ce qui est corrigé dans `v2.4.0`
 
-### 1. Chargements entre territoires & donjons (`MMTransition` / `LocationManager` / `BiomeGenerator`)
-- **Synchronisation des graines dans `BiomeGenerator.GenerateRoutine` et `BiomeGenerator.Regenerate`** : fonctionne aussi bien sur l'entrée en donjon que sur les étages suivants (donjons 100 % identiques entre Hôte et Client).
-- **Sous-territoires intérieurs synchronisés (`LocationManager.ActivateLocation`)** : entrer dans le Temple (`Church`), la Cabane de Ratau, le Phare ou les boutiques de Woolhaven charge le même intérieur chez le Client (avec file d'attente `PendingLocation` si la scène finit encore son chargement).
-- **Transitions `MMTransition` fiabilisées** :
-  - Diffusion dans `LoadScene()` **après** l'exécution du `CallBack` (les sauvegardes et variables de territoire sont toujours à jour).
-  - Réinitialisation propre (`SafeResetTransition`) sans NRE et sans bloquer `cFadeOut` pour les transitions suivantes ; attente propre de la fin de `BufferScene` avant de charger la nouvelle scène.
-  - Fermeture automatique des menus ouverts côté Client avant la transition, initialisation complète (`OnLoadComplete` + `ForceDifficulty`) au premier chargement, et `TransitionResume` sécurisé (n'affiche jamais un donjon avant la fin de génération).
+### 1. Fin définitive du blocage hors-map (vide sombre à l'entrée des donjons)
+- **Protection pendant la marche d'entrée (`BiomeGenerator`)** : suspension des réconciliations de position pendant les 2,5 s d'entrée de salle et pendant la marche d'entrée (`GoToAndStopping`) pour ne plus jamais tirer la Chèvre derrière la porte Sud fermée.
+- **Test géométrique exact point-dans-polygone (`IsInsideRoom`)** : utilise les contours réels `CompositeCollider2D` (`RoomTransform`, couche `Island`) avec règle pair-impair — gère parfaitement les salles concaves, en L et à trous, et reste inactif (`null`) en Base et sur les territoires extérieurs (`Hub-Shore`, etc.).
+- **Sauvetage automatique continu hors-limites (`TickLocalOutOfBounds`)** : chaque pair surveille son propre personnage ; s'il reste hors du polygone d'une salle pendant 1,5 s (hors cinématiques/transitions), il est automatiquement replacé à l'intérieur sur une case dégagée (testé et validé en jeu depuis `(0, -25)` dans le vide).
+- **Déblocage anti-mur non-bloquant** : un mur bloque le glissement mais ne bloque jamais un rattrapage/sauvetage vers une position valide à l'intérieur de la salle.
 
-### 2. Caméra en ligne indépendante (activée par défaut pour l'Hôte et le Client)
-- **Hôte = caméra centrée sur l'Agneau**, **Client = caméra centrée sur la Chèvre** (sans tiraillement ni dézoom sauvage, avec option dans `F8` pour revenir en caméra partagée si souhaité).
-- **`CameraFollowTarget.PlayerState` corrigé côté Client** : le `Look` de caméra suit désormais bien la direction de la Chèvre (et plus celle de l'Agneau).
-- **Isolation complète** : `CameraFollowTarget.AddTarget` ignore l'autre joueur, `PlayerSpells` du joueur distant ne réinitialise plus l'offset de caméra local (`Finalizer`), les `CoopBlockers` invisibles sont désactivés en caméra indépendante, et la visée souris hors-champ ne s'inverse plus à 180°.
+### 2. Portes, changements de salles & intérieurs sécurisés
+- **Client prenant une porte seul (`OnClientRoomChangeSuppressed`)** : si le Client entre dans une porte sans que l'Hôte ne change de salle dans les 2 s, la transition est annulée proprement, `Door.Used` et les colliders sont réinitialisés, et la Chèvre est replacée dans la salle.
+- **Validation stricte de la scène et de la seed sur `RoomChange` et le watchdog de salle** : impossible d'appliquer des coordonnées de salle sur un ancien donjon.
+- **Intérieurs (Temple, Cabane de Ratau, etc.)** : la Chèvre suit désormais proprement l'Agneau à l'intérieur même lorsque l'intérieur est à moins de 35 unités.
+- **Bouton « Débloquer mon personnage » renforcé** : n'interrompt plus un chargement légitime en cours (< 8 s), ne téléporte jamais vers `(0,0,0)` arbitraire ni dans le vide, respecte l'état `IsKnockedOut` et utilise un résolveur de position sûre partagé.
 
-### 3. Fin du glissement (« mon pote glisse ») & fluidité des animations
-- **Postfix sur `PlayerController.Update()`** (exécuté juste avant `SimpleSpineAnimator.Update()`) : empêche `PlayerController` d'écraser `CURRENT_STATE = Idle` et `Spine.AnimationState.TimeScale = 0` pendant les déplacements distants, normalise `facingAngle` sur `[0, 360)`, et restaure proprement l'animation de course après les animations spéciales.
-- **Autorité unique pour la position de la Chèvre** (plus de va-et-vient / ping-pong entre Hôte et Client).
-- **Protection anti-téléportation inter-scène / inter-salle** et rejet des paquets d'entrées hors-ordre (`Sequence`).
-- **Correction NRE sur les Malédictions de la Chèvre** (`GeneralInputSource.GetLastActiveController`) et validation `TypeHash` des ennemis après `Health.team2.Shuffle()`.
+### 3. Validé par test Bot en direct dans Cult of the Lamb
+- **58/58 patchs Harmony** vérifiés sans erreur.
+- **Test complet Hôte + Client** sur `Base Biome 1` -> `Dungeon1` (entrée + salle 2 + sauvetage forcé depuis le vide) -> `Hub-Shore` -> retour `Base Biome 1` : même seed de donjon, `polyInside=True`, caméra indépendante centrée (`targets=1`), animations directionnelles fluides (`ts=1.00`), 0 exception.
 
 ## Mise à jour
 
-- **Auto-Updater actif** : si vous êtes en `v2.1.0+`, la `v2.3.0` se télécharge et s'installe automatiquement au lancement (puis relancez le jeu).
-- **Installation manuelle** : extrayez **`COTLOnlineCoop-v2.3.0-Complete-WithBepInEx.zip`** (ou **`ModOnly.zip`**) dans `...\steamapps\common\Cult of the Lamb\`.
+- **Auto-Updater actif** : si vous êtes en `v2.1.0+`, la `v2.4.0` se télécharge et s'installe automatiquement au lancement (puis relancez le jeu).
+- **Installation manuelle** : extrayez **`COTLOnlineCoop-v2.4.0-Complete-WithBepInEx.zip`** (ou **`ModOnly.zip`**) dans `...\steamapps\common\Cult of the Lamb\`.

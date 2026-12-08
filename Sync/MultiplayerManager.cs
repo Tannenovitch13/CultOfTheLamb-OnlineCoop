@@ -84,10 +84,23 @@ namespace COTLOnlineCoop.Sync
         private float _roomMismatchTimer;
         private float _convStuckTimer;
         private float _lastResyncRequestTime;
+        private float _lastRoomOrSceneEnterTime;
+        private float _transitionSince = -1f;
+        private float _oobTimer;
+        private float _goatBlockedTimer;
+        private Vector3? _sceneSafePos;
         private string _lastBroadcastScene = "";
         private float _lastBroadcastSceneTime;
         private Coroutine _transitionSafetyCoroutine;
         private Coroutine _queuedRemoteLoadCoroutine;
+        private Coroutine _suppressedRoomCoroutine;
+
+        // Cached exact room polygon outlines (Opus fix #1: handles concave, L-shaped & donut rooms)
+        private static readonly List<List<Vector2[]>> _roomOutlines = new List<List<Vector2[]>>();
+        private static MMRoomGeneration.GenerateRoom _outlineRoom;
+        private static float _outlineCacheTime;
+        private static readonly HarmonyLib.AccessTools.FieldRef<Door, bool> DoorUsedRef =
+            HarmonyLib.AccessTools.FieldRefAccess<Door, bool>("Used");
 
         public List<string> EventLog { get; } = new List<string>();
         private const int MaxLogEntries = 30;
@@ -129,6 +142,7 @@ namespace COTLOnlineCoop.Sync
 
             SteamTransport.OnSteamInviteAccepted += HandleSteamInviteAccepted;
             SceneManager.sceneLoaded += OnSceneLoaded;
+            BiomeGenerator.OnBiomeChangeRoom += OnBiomeRoomChanged;
 
             // Default to DirectTcp if Steam isn't available
             if (!SteamTransport.IsSteamAvailable())
@@ -142,9 +156,259 @@ namespace COTLOnlineCoop.Sync
         private void OnDestroy()
         {
             SceneManager.sceneLoaded -= OnSceneLoaded;
+            BiomeGenerator.OnBiomeChangeRoom -= OnBiomeRoomChanged;
             FullSync?.UnwireStaticEvents();
             SteamTransport?.Dispose();
             TcpTransport?.Dispose();
+        }
+
+        private void OnBiomeRoomChanged()
+        {
+            _lastRoomOrSceneEnterTime = Time.realtimeSinceStartup;
+            _oobTimer = 0f;
+            _goatBlockedTimer = 0f;
+            _outlineRoom = null;
+        }
+
+        /// <summary>
+        /// Opus fix #1: Exact even-odd point-in-polygon check against GenerateRoom's Island CompositeCollider2D outlines.
+        /// Returns null in Base/Hub or when no outline exists (callers must NOT block or rescue when null).
+        /// </summary>
+        public static bool? IsInsideRoom(Vector2 p, float tolerance = 0f)
+        {
+            var room = MMRoomGeneration.GenerateRoom.Instance;
+            if (BiomeGenerator.Instance == null || BiomeGenerator.Instance.CurrentRoom == null || room == null)
+                return null;
+
+            if (room != _outlineRoom || Time.realtimeSinceStartup - _outlineCacheTime > 1f)
+            {
+                _outlineRoom = room;
+                _outlineCacheTime = Time.realtimeSinceStartup;
+                _roomOutlines.Clear();
+                int islandLayer = LayerMask.NameToLayer("Island");
+                var seen = new HashSet<CompositeCollider2D>();
+
+                if (room.RoomTransform != null && !room.RoomTransform.isTrigger && room.RoomTransform.pathCount > 0)
+                {
+                    AddCompositeOutline(room.RoomTransform, seen);
+                }
+
+                foreach (var c in room.GetComponentsInChildren<CompositeCollider2D>())
+                {
+                    if (c == null || c.gameObject.layer != islandLayer || c.isTrigger || c.pathCount == 0) continue;
+                    AddCompositeOutline(c, seen);
+                }
+            }
+
+            if (_roomOutlines.Count == 0) return null;
+
+            float tolSq = tolerance * tolerance;
+            foreach (var paths in _roomOutlines)
+            {
+                bool inside = false; // even-odd across all paths, so holes/L-shapes work accurately
+                foreach (var pts in paths)
+                {
+                    for (int i = 0, j = pts.Length - 1; i < pts.Length; j = i++)
+                    {
+                        Vector2 a = pts[i], b = pts[j];
+                        if ((a.y > p.y) != (b.y > p.y) &&
+                            p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)
+                        {
+                            inside = !inside;
+                        }
+                        if (tolerance > 0f)
+                        {
+                            Vector2 ab = b - a;
+                            float t = Mathf.Clamp01(Vector2.Dot(p - a, ab) / Mathf.Max(ab.sqrMagnitude, 1e-6f));
+                            if ((a + ab * t - p).sqrMagnitude <= tolSq) return true;
+                        }
+                    }
+                }
+                if (inside) return true;
+            }
+            return false;
+        }
+
+        private static void AddCompositeOutline(CompositeCollider2D c, HashSet<CompositeCollider2D> seen)
+        {
+            if (!seen.Add(c)) return;
+            var paths = new List<Vector2[]>();
+            for (int i = 0; i < c.pathCount; i++)
+            {
+                int count = c.GetPathPointCount(i);
+                if (count < 3) continue;
+                var pts = new Vector2[count];
+                c.GetPath(i, pts);
+                for (int k = 0; k < pts.Length; k++)
+                {
+                    pts[k] = c.transform.TransformPoint(pts[k]);
+                }
+                paths.Add(pts);
+            }
+            if (paths.Count > 0) _roomOutlines.Add(paths);
+        }
+
+        /// <summary>
+        /// Opus fix #3: Continuously monitors the locally owned character (Host=Lamb, Client=Goat)
+        /// and rescues it safely inside the dungeon room if it ever stays outside the polygon for 1.5s.
+        /// </summary>
+        private void TickLocalOutOfBounds(float dt)
+        {
+            int idx = Role == NetRole.Client ? 1 : 0;
+            if (PlayerFarming.players == null || PlayerFarming.players.Count <= idx)
+            {
+                _oobTimer = 0f;
+                return;
+            }
+
+            PlayerFarming me = PlayerFarming.players[idx];
+            bool entering = me != null && me.GoToAndStopping &&
+                            Time.realtimeSinceStartup - _lastRoomOrSceneEnterTime < 8f;
+
+            if (me == null || !me.gameObject.activeInHierarchy || entering || Time.timeScale <= 0f ||
+                MMTransition.IsPlaying || MMConversation.isPlaying || LetterBox.IsPlaying ||
+                IsInsideRoom(me.transform.position, 0.75f) != false)
+            {
+                _oobTimer = 0f;
+                return;
+            }
+
+            _oobTimer += dt;
+            if (_oobTimer < 1.5f) return;
+
+            _oobTimer = 0f;
+            if (TryGetRescuePosition(idx, out Vector3 pos))
+            {
+                PlacePlayer(me, pos, snapCamera: true);
+                AddLog("Hors-limites détecté -> personnage replacé dans la salle.");
+            }
+        }
+
+        private void RecordSceneSafePos()
+        {
+            int idx = Role == NetRole.Client ? 1 : 0;
+            if (_sceneSafePos.HasValue || MMTransition.IsPlaying || PlayerFarming.players == null ||
+                PlayerFarming.players.Count <= idx ||
+                Time.realtimeSinceStartup - _lastRoomOrSceneEnterTime < 2.5f)
+            {
+                return;
+            }
+
+            var me = PlayerFarming.players[idx];
+            if (me != null && me.state != null && !me.GoToAndStopping && IsLocomotionState(me.state.CURRENT_STATE))
+            {
+                _sceneSafePos = me.transform.position;
+            }
+        }
+
+        private bool TryGetRescuePosition(int idx, out Vector3 pos)
+        {
+            int other = 1 - idx;
+            if (PlayerFarming.players != null && PlayerFarming.players.Count > other &&
+                PlayerFarming.players[other] != null &&
+                PlayerFarming.players[other].gameObject.activeInHierarchy)
+            {
+                Vector3 o = PlayerFarming.players[other].transform.position;
+                if (IsInsideRoom(o) != false && TryFindSpot(o, 2.5f, true, out pos))
+                    return true;
+            }
+
+            var room = MMRoomGeneration.GenerateRoom.Instance;
+            if (room != null && IsInsideRoom(room.transform.position).HasValue)
+            {
+                if (TryFindSpot(room.transform.position, 15f, false, out pos))
+                    return true;
+            }
+
+            pos = _sceneSafePos ?? Vector3.zero;
+            return _sceneSafePos.HasValue;
+        }
+
+        private static bool TryFindSpot(Vector3 origin, float maxRadius, bool needLineOfSight, out Vector3 pos)
+        {
+            int obstacles = LayerMask.GetMask("Obstacles");
+            int walls = LayerMask.GetMask("Island", "Obstacles");
+            for (float r = needLineOfSight ? 1.2f : 0f; r <= maxRadius; r += 0.8f)
+            {
+                int steps = r == 0f ? 1 : 12;
+                for (int i = 0; i < steps; i++)
+                {
+                    float a = i * Mathf.PI / 6f;
+                    Vector3 c = origin + new Vector3(Mathf.Cos(a), Mathf.Sin(a), 0f) * r;
+                    if (IsInsideRoom(c) == false) continue;
+                    if (Physics2D.OverlapCircle(c, 0.35f, obstacles) != null) continue;
+                    if (needLineOfSight && Physics2D.Linecast(origin, c, walls).collider != null) continue;
+                    pos = c;
+                    return true;
+                }
+            }
+            pos = origin;
+            return false;
+        }
+
+        private static void PlacePlayer(PlayerFarming p, Vector3 pos, bool snapCamera)
+        {
+            if (p == null) return;
+            p.AbortGoTo();
+            p.transform.position = pos;
+            if (p.unitObject != null)
+            {
+                p.unitObject.vx = 0f;
+                p.unitObject.vy = 0f;
+            }
+            if (p.state != null && !p.IsKnockedOut)
+            {
+                p.state.LockStateChanges = false;
+                p.state.CURRENT_STATE = StateMachine.State.Idle;
+            }
+            if (snapCamera && CameraFollowTarget.Instance != null)
+            {
+                CameraFollowTarget.Instance.SnapTo(pos);
+            }
+        }
+
+        /// <summary>
+        /// Opus fix #4: When the Client walks into a dungeon door alone and ChangeRoom is suppressed,
+        /// wait 2s for Host to follow; if Host stayed in the same room, clear the transition, reset Door.Used,
+        /// re-enable colliders, and pull Goat safely back inside the room.
+        /// </summary>
+        public void OnClientRoomChangeSuppressed()
+        {
+            if (_suppressedRoomCoroutine == null)
+            {
+                _suppressedRoomCoroutine = StartCoroutine(SuppressedRoomRoutine());
+            }
+        }
+
+        private IEnumerator SuppressedRoomRoutine()
+        {
+            var bg = BiomeGenerator.Instance;
+            int x = bg != null ? bg.CurrentX : 0;
+            int y = bg != null ? bg.CurrentY : 0;
+            yield return new WaitForSecondsRealtime(2.0f);
+            _suppressedRoomCoroutine = null;
+
+            if (!IsConnectedSession || Role != NetRole.Client || bg == null || bg != BiomeGenerator.Instance ||
+                bg.CurrentX != x || bg.CurrentY != y)
+            {
+                yield break;
+            }
+
+            if (MMTransition.IsPlaying) SafeResetTransition();
+            if (Door.Doors != null)
+            {
+                for (int i = 0; i < Door.Doors.Count; i++)
+                {
+                    if (Door.Doors[i] != null) DoorUsedRef(Door.Doors[i]) = false;
+                }
+            }
+            PlayerFarming.SetCollidersActive(true);
+
+            if (PlayerFarming.players != null && PlayerFarming.players.Count > 1 && PlayerFarming.players[1] != null)
+            {
+                bool found = TryGetRescuePosition(1, out Vector3 pos);
+                PlacePlayer(PlayerFarming.players[1], found ? pos : PlayerFarming.players[1].transform.position, snapCamera: true);
+            }
         }
 
         private void WireTransport(INetworkTransport transport)
@@ -261,13 +525,22 @@ namespace COTLOnlineCoop.Sync
 
         /// <summary>
         /// Emergency anti-softlock recovery: unlocks movement/state, closes stuck letterbox/conversation,
-        /// restores Time.timeScale, and teleports local player next to partner if needed.
+        /// restores Time.timeScale, and teleports to a GUARANTEED walkable interior position (never into the void!).
         /// </summary>
         public void EmergencyUnstickLocalPlayer()
         {
             try
             {
+                // Opus fix #7: Never abort a legitimate in-progress scene load!
+                if (!IsPlayableScene(SceneManager.GetActiveScene().name) ||
+                    (MMTransition.IsPlaying && (_transitionSince < 0f || Time.realtimeSinceStartup - _transitionSince < 8f)))
+                {
+                    AddLog("Chargement en cours, réessayez dans quelques secondes.");
+                    return;
+                }
+
                 Time.timeScale = 1f;
+                PlayerFarming.SetCollidersActive(true);
                 if (MonoSingleton<UINavigatorNew>.Instance != null)
                 {
                     MonoSingleton<UINavigatorNew>.Instance.LockInput = false;
@@ -283,27 +556,25 @@ namespace COTLOnlineCoop.Sync
                 {
                     LetterBox.Hide();
                 }
-
-                if (PlayerFarming.players != null && PlayerFarming.players.Count > 0)
+                if (MMTransition.IsPlaying)
                 {
-                    int localIdx = Role == NetRole.Client ? 1 : 0;
-                    int otherIdx = localIdx == 0 ? 1 : 0;
-                    if (localIdx < PlayerFarming.players.Count && PlayerFarming.players[localIdx] != null)
-                    {
-                        PlayerFarming me = PlayerFarming.players[localIdx];
-                        me.AbortGoTo();
-                        if (me.state != null)
-                        {
-                            me.state.LockStateChanges = false;
-                            me.state.CURRENT_STATE = StateMachine.State.Idle;
-                        }
-                        if (otherIdx < PlayerFarming.players.Count && PlayerFarming.players[otherIdx] != null && PlayerFarming.players[otherIdx].gameObject.activeInHierarchy)
-                        {
-                            me.transform.position = PlayerFarming.players[otherIdx].transform.position + new Vector3(1.2f, 0f, 0f);
-                        }
-                    }
+                    SafeResetTransition();
                 }
-                AddLog("Personnage débloqué !");
+
+                // Opus fix #6: Safe shared rescue resolver (never teleports to arbitrary (0,0,0) or knocks out of KnockedOut state)
+                int localIdx = Role == NetRole.Client ? 1 : 0;
+                if (PlayerFarming.players == null || PlayerFarming.players.Count <= localIdx ||
+                    PlayerFarming.players[localIdx] == null)
+                {
+                    if (IsConnectedSession) EnsureGoatSpawned(playEffects: false);
+                    AddLog("Personnage absent : réapparition demandée.");
+                    return;
+                }
+
+                PlayerFarming me = PlayerFarming.players[localIdx];
+                bool found = TryGetRescuePosition(localIdx, out Vector3 dest);
+                PlacePlayer(me, found ? dest : me.transform.position, snapCamera: true);
+                AddLog(found ? "Personnage replacé en sécurité." : "Contrôles débloqués, aucune position sûre trouvée.");
             }
             catch (Exception ex)
             {
@@ -394,6 +665,11 @@ namespace COTLOnlineCoop.Sync
             _lastLambAnim = "";
             _hasWorldState = false;
             _lambStateMismatch = 0f;
+            _oobTimer = 0f;
+            _goatBlockedTimer = 0f;
+            _sceneSafePos = null;
+            _outlineRoom = null;
+            _lastRoomOrSceneEnterTime = Time.realtimeSinceStartup;
             InputManager.Remote.Clear();
 
             if (!IsConnectedSession) return;
@@ -506,6 +782,10 @@ namespace COTLOnlineCoop.Sync
 
         private void Update()
         {
+            // Opus fix #7: Track how long MMTransition has been playing so Unstick never kills a live load
+            if (!MMTransition.IsPlaying) _transitionSince = -1f;
+            else if (_transitionSince < 0f) _transitionSince = Time.realtimeSinceStartup;
+
             // Always poll Steam transport so invites work even before hosting/joining
             SteamTransport?.Poll();
             if (SelectedTransport == TransportKind.DirectTcp)
@@ -549,6 +829,10 @@ namespace COTLOnlineCoop.Sync
             UpdatePlayerKeyboardFlags();
 
             float dt = Time.unscaledDeltaTime;
+
+            // Opus fixes #3 & #6: Record safe fallback spawn & continuously rescue locally owned player if outside dungeon polygon
+            RecordSceneSafePos();
+            TickLocalOutOfBounds(dt);
 
             // Watchdog: ensure Goat stays alive & visible on both Host and Client in playable scenes
             _goatWatchdogTimer += dt;
@@ -616,7 +900,16 @@ namespace COTLOnlineCoop.Sync
         /// </summary>
         public void ApplyRemoteLocomotionPostUpdate(PlayerController pc, PlayerFarming pf)
         {
-            if (Time.timeScale <= 0f || pf.GoToAndStopping)
+            if (Time.timeScale <= 0f || pf.GoToAndStopping || MMTransition.IsPlaying)
+                return;
+
+            // P0 OUT-OF-BOUNDS FIX: Never override player positions during the first 2.5s after entering a scene/room,
+            // or while Lamb is executing BiomeGenerator's entrance GoToAndStop walk (Opus fix #8: limited to first 8s after room entry!)
+            if (Time.realtimeSinceStartup - _lastRoomOrSceneEnterTime < 2.5f)
+                return;
+            if (Time.realtimeSinceStartup - _lastRoomOrSceneEnterTime < 8.0f &&
+                PlayerFarming.players != null && PlayerFarming.players.Count > 0 &&
+                PlayerFarming.players[0] != null && PlayerFarming.players[0].GoToAndStopping)
                 return;
 
             float dt = Time.deltaTime;
@@ -648,14 +941,25 @@ namespace COTLOnlineCoop.Sync
                     Vector3 target = new Vector3(rem.PlayerPos.x, rem.PlayerPos.y, oldPos.z);
                     float dist = Vector3.Distance(oldPos, target);
 
-                    if (dist > 6.0f && dist < 35.0f)
+                    // Opus fixes #1 & #2: Exact polygon check + wall blocks sliding, NEVER blocks rescuing a stuck/out-of-bounds copy!
+                    bool targetOk = IsInsideRoom(target, 0.6f) != false;
+                    bool selfOut = IsInsideRoom(oldPos, 0.6f) == false;
+                    bool crossesWall = dist > 0.25f &&
+                        Physics2D.Linecast(oldPos, target, LayerMask.GetMask("Island", "Obstacles")).collider != null;
+                    _goatBlockedTimer = crossesWall ? _goatBlockedTimer + dt : 0f;
+
+                    if (targetOk && dist < 35.0f)
                     {
-                        pf.transform.position = target;
-                    }
-                    else if (dist > 0.25f)
-                    {
-                        float catchup = Mathf.Lerp(pc.RunSpeed * 0.9f, pc.RunSpeed * 2.2f, Mathf.Clamp01((dist - 0.25f) / 2.5f));
-                        pf.transform.position = Vector3.MoveTowards(oldPos, target, dt * catchup);
+                        if (dist > 6.0f || (selfOut && dist > 0.25f) || _goatBlockedTimer > 0.5f)
+                        {
+                            pf.transform.position = target;
+                            _goatBlockedTimer = 0f;
+                        }
+                        else if (dist > 0.25f && !crossesWall)
+                        {
+                            float catchup = Mathf.Lerp(pc.RunSpeed * 0.9f, pc.RunSpeed * 2.2f, Mathf.Clamp01((dist - 0.25f) / 2.5f));
+                            pf.transform.position = Vector3.MoveTowards(oldPos, target, dt * catchup);
+                        }
                     }
 
                     Vector3 delta = pf.transform.position - oldPos;
@@ -682,14 +986,18 @@ namespace COTLOnlineCoop.Sync
                 Vector3 target = new Vector3(_latestLambState.PosX, _latestLambState.PosY, _latestLambState.PosZ);
                 float dist = Vector3.Distance(oldPos, target);
 
-                if (dist >= 4.5f)
+                // Opus fix #1: Exact polygon check so Lamb is never pulled into void nor rejected in L-shaped rooms
+                if (IsInsideRoom(target, 0.6f) != false)
                 {
-                    pf.transform.position = target;
-                }
-                else if (dist >= 0.05f)
-                {
-                    float speed = Mathf.Lerp(pc.RunSpeed * 1.1f, pc.RunSpeed * 2.5f, Mathf.Clamp01(dist / 2.5f));
-                    pf.transform.position = Vector3.MoveTowards(oldPos, target, dt * speed);
+                    if (dist >= 4.5f)
+                    {
+                        pf.transform.position = target;
+                    }
+                    else if (dist >= 0.05f)
+                    {
+                        float speed = Mathf.Lerp(pc.RunSpeed * 1.1f, pc.RunSpeed * 2.5f, Mathf.Clamp01(dist / 2.5f));
+                        pf.transform.position = Vector3.MoveTowards(oldPos, target, dt * speed);
+                    }
                 }
 
                 // Prevent double-movement from UnitObject physics on mirrored remote Lamb
@@ -1484,7 +1792,17 @@ namespace COTLOnlineCoop.Sync
                         int y = r.ReadInt32();
                         int seed = r.ReadInt32();
                         PendingDungeonSeed = seed;
-                        ExecuteRemoteRoomChange(x, y);
+                        // Opus fix #5: Never apply room coordinates onto a different dungeon's graph!
+                        var bg = BiomeGenerator.Instance;
+                        if (bg != null && bg.CurrentRoom != null && bg.Seed == seed)
+                        {
+                            ExecuteRemoteRoomChange(x, y);
+                        }
+                        else
+                        {
+                            PendingRoomX = x;
+                            PendingRoomY = y;
+                        }
                     }
                     break;
                 }
@@ -1530,6 +1848,20 @@ namespace COTLOnlineCoop.Sync
                     targetMgr.gameObject.SetActive(true);
                     LocationManager.ActivateLocation(targetLoc);
                     PlayerFarming.Location = targetLoc;
+                    _sceneSafePos = null;
+                    _lastRoomOrSceneEnterTime = Time.realtimeSinceStartup;
+
+                    // Bring Client Goat cleanly into the indoor sub-location (Temple, Ratau Inside, etc.)
+                    if (PlayerFarming.players != null && PlayerFarming.players.Count >= 2 &&
+                        PlayerFarming.players[0] != null && PlayerFarming.players[1] != null)
+                    {
+                        Vector3 lambPos = PlayerFarming.players[0].transform.position;
+                        if (Vector3.Distance(lambPos, PlayerFarming.players[1].transform.position) > 6.0f)
+                        {
+                            TryFindSpot(lambPos, 2.5f, true, out Vector3 insidePos);
+                            PlacePlayer(PlayerFarming.players[1], insidePos, snapCamera: IndependentCamera);
+                        }
+                    }
                     AddLog($"Sous-territoire synchronisé -> {targetLoc}");
                 }
                 else
@@ -1712,8 +2044,8 @@ namespace COTLOnlineCoop.Sync
                 _sceneMismatchTimer = 0f;
             }
 
-            // Anti-softlock Watchdog 2: Dungeon room mismatch auto-recovery
-            if (hostHasBiome && !MMTransition.IsPlaying && BiomeGenerator.Instance != null && BiomeGenerator.Instance.CurrentRoom != null)
+            // Anti-softlock Watchdog 2: Dungeon room mismatch auto-recovery (Opus fix #5: require matching scene!)
+            if (hostHasBiome && hostScene == myScene && !MMTransition.IsPlaying && BiomeGenerator.Instance != null && BiomeGenerator.Instance.CurrentRoom != null)
             {
                 if (BiomeGenerator.Instance.CurrentX != hostRoomX || BiomeGenerator.Instance.CurrentY != hostRoomY)
                 {
@@ -1890,9 +2222,17 @@ namespace COTLOnlineCoop.Sync
             if (PlayerFarming.players == null || !_latestGoatState.Exists || PlayerFarming.players.Count < 2)
                 return;
 
-            // Opus fix #5: Only reconcile when in the same scene & room as Host
+            // Opus fix #9: Guard 35-unit snap by transition, grace period, scene, room, AND room polygon!
+            if (MMTransition.IsPlaying || Time.realtimeSinceStartup - _lastRoomOrSceneEnterTime < 2.5f)
+                return;
+
             string myScene = SceneManager.GetActiveScene().name ?? "";
             if (!string.IsNullOrEmpty(_lastHostScene) && _lastHostScene != myScene)
+                return;
+
+            var bg = BiomeGenerator.Instance;
+            if (bg != null && bg.CurrentRoom != null && _lastHostHasBiome &&
+                (bg.CurrentX != _lastHostRoomX || bg.CurrentY != _lastHostRoomY))
                 return;
 
             PlayerFarming goat = PlayerFarming.players[1];
@@ -1900,6 +2240,9 @@ namespace COTLOnlineCoop.Sync
                 return;
 
             Vector3 target = new Vector3(_latestGoatState.PosX, _latestGoatState.PosY, _latestGoatState.PosZ);
+            if (IsInsideRoom(target, 0.6f) == false)
+                return;
+
             float dist = Vector3.Distance(goat.transform.position, target);
 
             // Opus fix #1: Client is sole authority for local Goat locomotion; only snap beyond the Host's 35-unit follow range!
@@ -2039,7 +2382,16 @@ namespace COTLOnlineCoop.Sync
             IsApplyingRemoteRoomChange = true;
             try
             {
-                BiomeGenerator.ChangeRoom(x, y);
+                int dx = x - bg.CurrentX;
+                int dy = y - bg.CurrentY;
+                if (Mathf.Abs(dx) + Mathf.Abs(dy) == 1)
+                {
+                    BiomeGenerator.ChangeRoom(new Vector2Int(dx, dy));
+                }
+                else
+                {
+                    BiomeGenerator.ChangeRoom(x, y);
+                }
             }
             catch (Exception ex)
             {

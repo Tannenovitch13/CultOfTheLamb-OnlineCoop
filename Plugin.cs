@@ -2,6 +2,7 @@ using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using COTLOnlineCoop.Sync;
+using COTLOnlineCoop.Testing;
 using COTLOnlineCoop.UI;
 using COTLOnlineCoop.Updater;
 using HarmonyLib;
@@ -14,7 +15,7 @@ namespace COTLOnlineCoop
     {
         public const string PluginGuid = "com.cotl.onlinecoop";
         public const string PluginName = "Cult of the Lamb Online Co-op";
-        public const string PluginVersion = "2.3.0";
+        public const string PluginVersion = "2.4.0";
 
         public static ManualLogSource Log { get; private set; }
         public static ConfigEntry<KeyCode> ToggleMenuKey { get; private set; }
@@ -54,8 +55,9 @@ namespace COTLOnlineCoop
             hostObj.hideFlags = HideFlags.HideAndDontSave;
             hostObj.AddComponent<MultiplayerManager>();
             hostObj.AddComponent<MultiplayerUI>();
+            AutoTestBot.TryAttach(hostObj);
 
-            if (AutoCheckUpdates.Value)
+            if (AutoCheckUpdates.Value && !AutoTestBot.IsRunning)
             {
                 AutoUpdater.Instance.CheckForUpdatesAsync(AutoInstallUpdates.Value);
             }

@@ -251,6 +251,11 @@ namespace COTLOnlineCoop.Input
 
             _h = p0.GetAxis(1);
             _v = p0.GetAxis(0);
+            if (Testing.AutoTestBot.IsRunning)
+            {
+                _h = Testing.AutoTestBot.BotSyntheticAxis.x;
+                _v = Testing.AutoTestBot.BotSyntheticAxis.y;
+            }
             _sh = p0.GetAxis(96);
             _sv = p0.GetAxis(97);
             _uh = p0.GetAxis(35);
