@@ -95,7 +95,8 @@ namespace COTLOnlineCoop.Patches
         [HarmonyPatch(typeof(BiomeGenerator), nameof(BiomeGenerator.RandomiseSeed))]
         private static bool Prefix_RandomiseSeed(BiomeGenerator __instance)
         {
-            if (IsClient && Mgr.PendingDungeonSeed.HasValue)
+            // Apply pre-agreed seed on BOTH Host and Client so dungeons are 100% identical with zero race condition!
+            if (Mgr != null && Mgr.IsConnectedSession && Mgr.PendingDungeonSeed.HasValue)
             {
                 __instance.Seed = Mgr.PendingDungeonSeed.Value;
                 return false;
@@ -107,10 +108,10 @@ namespace COTLOnlineCoop.Patches
         [HarmonyPatch(typeof(BiomeGenerator), nameof(BiomeGenerator.Generate))]
         private static void Prefix_BiomeGenerate(BiomeGenerator __instance)
         {
-            if (IsClient && Mgr.PendingDungeonSeed.HasValue)
+            if (Mgr != null && Mgr.IsConnectedSession && Mgr.PendingDungeonSeed.HasValue)
             {
                 __instance.Seed = Mgr.PendingDungeonSeed.Value;
-                Plugin.Log.LogInfo($"[WorldSync] Applied Host dungeon seed: {__instance.Seed}");
+                Plugin.Log.LogInfo($"[WorldSync] Applied synchronized dungeon seed: {__instance.Seed}");
             }
         }
 

@@ -36,6 +36,8 @@ namespace COTLOnlineCoop.Sync
         public bool IsApplyingRemoteInteraction { get; private set; }
         public bool IsApplyingRemoteConversation { get; private set; }
         public bool IsApplyingRemoteMapNode { get; private set; }
+        public bool IsApplyingRemoteTrinket { get; private set; }
+        public bool IsApplyingRemoteUpgrade { get; private set; }
 
         // Live sync stats for UI
         public int SyncedEnemiesCount { get; private set; }
@@ -53,6 +55,7 @@ namespace COTLOnlineCoop.Sync
         private readonly Dictionary<int, Projectile> _clientProjectiles = new Dictionary<int, Projectile>();
         private readonly Dictionary<int, PickUp> _clientPickups = new Dictionary<int, PickUp>();
         private readonly Dictionary<int, string> _lastEnemyAnim = new Dictionary<int, string>();
+        private readonly Dictionary<int, Vector3> _enemyTargetPos = new Dictionary<int, Vector3>();
         private readonly Dictionary<int, string> _lastFollowerAnim = new Dictionary<int, string>();
         private readonly HashSet<int> _seenProjIdsScratch = new HashSet<int>();
         private readonly List<int> _toRemoveProjScratch = new List<int>();
@@ -102,11 +105,35 @@ namespace COTLOnlineCoop.Sync
             _clientProjectiles.Clear();
             _clientPickups.Clear();
             _lastEnemyAnim.Clear();
+            _enemyTargetPos.Clear();
             _lastFollowerAnim.Clear();
             SyncedEnemiesCount = 0;
             SyncedProjectilesCount = 0;
             SyncedPickupsCount = 0;
             SyncedFollowersCount = 0;
+        }
+
+        public void TickClientSmooth(float dt)
+        {
+            if (!_mgr.SyncEnemies || _enemyTargetPos.Count == 0 || Health.team2 == null)
+                return;
+
+            List<Health> enemies = Health.team2;
+            float t = Mathf.Clamp01(dt * 18f);
+            foreach (var kv in _enemyTargetPos)
+            {
+                int idx = kv.Key;
+                if (idx < 0 || idx >= enemies.Count) continue;
+                Health h = enemies[idx];
+                if (h == null || h.gameObject == null || !h.gameObject.activeInHierarchy || h.HP <= 0f) continue;
+
+                Vector3 target = kv.Value;
+                float dist = Vector3.Distance(h.transform.position, target);
+                if (dist > 3.5f)
+                    h.transform.position = target;
+                else if (dist > 0.04f)
+                    h.transform.position = Vector3.Lerp(h.transform.position, target, t);
+            }
         }
 
         public void TickHost(float dt)
@@ -241,16 +268,13 @@ namespace COTLOnlineCoop.Sync
                     continue;
                 }
 
-                // Position & velocity reconciliation
+                // Store authoritative target for smooth 60+ FPS per-frame interpolation
                 Vector3 hostPos = new Vector3(e.PosX, e.PosY, e.PosZ);
+                _enemyTargetPos[e.Index] = hostPos;
                 float dist = Vector3.Distance(h.transform.position, hostPos);
-                if (dist > 3.0f)
+                if (dist > 3.5f)
                 {
                     h.transform.position = hostPos;
-                }
-                else if (dist > 0.08f)
-                {
-                    h.transform.position = Vector3.Lerp(h.transform.position, hostPos, 0.55f);
                 }
 
                 UnitObject unit = GetCachedUnit(h);
@@ -1283,6 +1307,85 @@ namespace COTLOnlineCoop.Sync
             finally
             {
                 IsApplyingRemoteMapNode = false;
+            }
+        }
+
+        #endregion
+
+        #region 8. Tarot Cards & Cult Upgrades Sync
+
+        public void BroadcastTrinketAdded(TarotCards.TarotCard card, PlayerFarming playerFarming)
+        {
+            if (card == null || !_mgr.IsConnectedSession || IsApplyingRemoteTrinket)
+                return;
+
+            int playerIdx = playerFarming != null ? (playerFarming.isLamb ? 0 : 1) : 0;
+            byte[] packet = PacketCodec.Build(PacketType.TrinketSync, w =>
+            {
+                w.Write(playerIdx);
+                w.Write((int)card.CardType);
+                w.Write(card.UpgradeIndex);
+            });
+            _mgr.ActiveTransport.Send(packet, reliable: true);
+        }
+
+        public void HandleTrinketSync(BinaryReader r)
+        {
+            int playerIdx = r.ReadInt32();
+            TarotCards.Card cardType = (TarotCards.Card)r.ReadInt32();
+            int upgradeIdx = r.ReadInt32();
+
+            if (PlayerFarming.players == null || playerIdx < 0 || playerIdx >= PlayerFarming.players.Count)
+                return;
+
+            PlayerFarming pf = PlayerFarming.players[playerIdx];
+            if (pf == null) return;
+
+            IsApplyingRemoteTrinket = true;
+            try
+            {
+                if (!TrinketManager.HasTrinket(cardType, pf))
+                {
+                    TrinketManager.AddTrinket(new TarotCards.TarotCard(cardType, upgradeIdx), pf);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[FullWorldSync] HandleTrinketSync error: {ex.Message}");
+            }
+            finally
+            {
+                IsApplyingRemoteTrinket = false;
+            }
+        }
+
+        public void BroadcastUpgradeUnlocked(UpgradeSystem.Type upgradeType)
+        {
+            if (!_mgr.IsConnectedSession || IsApplyingRemoteUpgrade)
+                return;
+
+            byte[] packet = PacketCodec.Build(PacketType.UpgradeUnlock, w => w.Write((int)upgradeType));
+            _mgr.ActiveTransport.Send(packet, reliable: true);
+        }
+
+        public void HandleUpgradeUnlock(BinaryReader r)
+        {
+            UpgradeSystem.Type upgradeType = (UpgradeSystem.Type)r.ReadInt32();
+            IsApplyingRemoteUpgrade = true;
+            try
+            {
+                if (!UpgradeSystem.GetUnlocked(upgradeType))
+                {
+                    UpgradeSystem.UnlockAbility(upgradeType, instant: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[FullWorldSync] HandleUpgradeUnlock error: {ex.Message}");
+            }
+            finally
+            {
+                IsApplyingRemoteUpgrade = false;
             }
         }
 

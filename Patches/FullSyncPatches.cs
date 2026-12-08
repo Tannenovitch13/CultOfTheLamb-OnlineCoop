@@ -313,5 +313,29 @@ namespace COTLOnlineCoop.Patches
         }
 
         #endregion
+
+        #region 7. Tarot Cards & Cult Upgrades Sync
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(TrinketManager), nameof(TrinketManager.AddTrinket))]
+        private static void Postfix_AddTrinket(TarotCards.TarotCard card, PlayerFarming playerFarming)
+        {
+            if (Mgr != null && Mgr.IsConnectedSession && Sync != null && !Sync.IsApplyingRemoteTrinket && card != null)
+            {
+                Sync.BroadcastTrinketAdded(card, playerFarming);
+            }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(UpgradeSystem), nameof(UpgradeSystem.UnlockAbility))]
+        private static void Postfix_UnlockAbility(UpgradeSystem.Type Type, bool __result)
+        {
+            if (__result && Mgr != null && Mgr.IsConnectedSession && Sync != null && !Sync.IsApplyingRemoteUpgrade)
+            {
+                Sync.BroadcastUpgradeUnlocked(Type);
+            }
+        }
+
+        #endregion
     }
 }

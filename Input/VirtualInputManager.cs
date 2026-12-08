@@ -27,6 +27,8 @@ namespace COTLOnlineCoop.Input
         public float UiVertical { get; private set; }
         public bool UsingMouse { get; private set; }
         public Vector2 AimWorldPos { get; private set; }
+        public bool HasPlayerPos { get; private set; }
+        public Vector2 PlayerPos { get; private set; }
         public float LastReceivedTime { get; private set; }
 
         public void ApplyPacket(in InputFramePacket pkt)
@@ -48,6 +50,8 @@ namespace COTLOnlineCoop.Input
             UiVertical = pkt.UiVertical;
             UsingMouse = pkt.UsingMouse;
             AimWorldPos = new Vector2(pkt.AimWorldX, pkt.AimWorldY);
+            HasPlayerPos = pkt.HasPlayerPos;
+            PlayerPos = new Vector2(pkt.PlayerPosX, pkt.PlayerPosY);
             LastReceivedTime = Time.realtimeSinceStartup;
         }
 
@@ -255,6 +259,21 @@ namespace COTLOnlineCoop.Input
 
         public InputFramePacket ConsumeLocalPacket()
         {
+            bool hasPos = false;
+            float px = 0f, py = 0f;
+            var mgr = MultiplayerManager.Instance;
+            if (mgr != null && PlayerFarming.players != null)
+            {
+                int localIdx = mgr.Role == NetRole.Client ? 1 : 0;
+                if (localIdx < PlayerFarming.players.Count && PlayerFarming.players[localIdx] != null && PlayerFarming.players[localIdx].gameObject.activeInHierarchy)
+                {
+                    Vector3 p = PlayerFarming.players[localIdx].transform.position;
+                    hasPos = true;
+                    px = p.x;
+                    py = p.y;
+                }
+            }
+
             var pkt = new InputFramePacket
             {
                 Sequence = ++_sequence,
@@ -269,7 +288,10 @@ namespace COTLOnlineCoop.Input
                 UiVertical = _uv,
                 UsingMouse = _usingMouse,
                 AimWorldX = _aimWorldPos.x,
-                AimWorldY = _aimWorldPos.y
+                AimWorldY = _aimWorldPos.y,
+                HasPlayerPos = hasPos,
+                PlayerPosX = px,
+                PlayerPosY = py
             };
             _accumDownMask = 0;
             _accumUpMask = 0;

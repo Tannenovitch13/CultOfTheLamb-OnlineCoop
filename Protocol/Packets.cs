@@ -14,6 +14,7 @@ namespace COTLOnlineCoop.Protocol
 
         WorldSnapshot = 10,
         ClientReady = 11,
+        RequestResync = 12,
 
         PlayerInput = 20,
         WorldStateTick = 21,
@@ -38,6 +39,8 @@ namespace COTLOnlineCoop.Protocol
         StructureEvent = 51,
         InteractionEvent = 52,
         ConversationEvent = 53,
+        TrinketSync = 54,
+        UpgradeUnlock = 55,
 
         ChatMessage = 60
     }
@@ -140,6 +143,9 @@ namespace COTLOnlineCoop.Protocol
         public bool UsingMouse;
         public float AimWorldX;
         public float AimWorldY;
+        public bool HasPlayerPos;
+        public float PlayerPosX;
+        public float PlayerPosY;
 
         public void Write(BinaryWriter w)
         {
@@ -156,6 +162,9 @@ namespace COTLOnlineCoop.Protocol
             w.Write(UsingMouse);
             w.Write(AimWorldX);
             w.Write(AimWorldY);
+            w.Write(HasPlayerPos);
+            w.Write(PlayerPosX);
+            w.Write(PlayerPosY);
         }
 
         public static InputFramePacket Read(BinaryReader r)
@@ -174,7 +183,10 @@ namespace COTLOnlineCoop.Protocol
                 UiVertical = r.ReadSingle(),
                 UsingMouse = r.ReadBoolean(),
                 AimWorldX = r.ReadSingle(),
-                AimWorldY = r.ReadSingle()
+                AimWorldY = r.ReadSingle(),
+                HasPlayerPos = r.ReadBoolean(),
+                PlayerPosX = r.ReadSingle(),
+                PlayerPosY = r.ReadSingle()
             };
         }
     }

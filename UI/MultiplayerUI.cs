@@ -418,10 +418,21 @@ namespace COTLOnlineCoop.UI
             }
             else if (mgr.Role == NetRole.Client)
             {
-                if (GUILayout.Button("Forcer apparition Chèvre locale", GUILayout.Height(26)))
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("Forcer apparition Chèvre", GUILayout.Height(26)))
                 {
                     mgr.EnsureGoatSpawned(playEffects: false);
                 }
+                if (GUILayout.Button("Resynchroniser monde", GUILayout.Height(26)))
+                {
+                    mgr.RequestResyncFromHost();
+                }
+                GUILayout.EndHorizontal();
+            }
+
+            if (GUILayout.Button("Débloquer mon personnage (Anti-Softlock / TP partenaire)", GUILayout.Height(25)))
+            {
+                mgr.EmergencyUnstickLocalPlayer();
             }
 
             GUILayout.Space(4);

@@ -64,6 +64,12 @@ namespace COTLOnlineCoop.Sync
         public bool IsApplyingRemoteCoopLifecycle { get; private set; }
         public bool ClientWorldLoaded { get; private set; }
 
+        // Anti-softlock drift watchdogs
+        private float _sceneMismatchTimer;
+        private float _roomMismatchTimer;
+        private float _convStuckTimer;
+        private float _lastResyncRequestTime;
+
         public List<string> EventLog { get; } = new List<string>();
         private const int MaxLogEntries = 30;
 
@@ -165,6 +171,7 @@ namespace COTLOnlineCoop.Sync
             SelectedTransport = kind;
             Role = NetRole.Host;
             ClientWorldLoaded = false;
+            Application.runInBackground = true;
             ActiveTransport.StartHost(hostArg);
             AddLog($"Hébergement démarré ({kind}).");
         }
@@ -176,6 +183,7 @@ namespace COTLOnlineCoop.Sync
             Role = NetRole.Client;
             ClientWorldLoaded = false;
             _hasWorldState = false;
+            Application.runInBackground = true;
             ActiveTransport.Connect(targetArg);
             AddLog($"Tentative de connexion ({kind}) vers {targetArg}...");
         }
@@ -211,10 +219,72 @@ namespace COTLOnlineCoop.Sync
 
         public void SpawnGoatManually()
         {
-            EnsureGoatSpawned(playEffects: true);
+            EnsureGoatSpawned(playEffects: false);
             if (IsConnectedSession && Role == NetRole.Host)
             {
                 SendCoopLifecycle(CoopLifecycleEvent.SpawnGoat, 1, -1f);
+            }
+        }
+
+        public void RequestResyncFromHost()
+        {
+            if (!IsConnectedSession || Role != NetRole.Client) return;
+            if (Time.realtimeSinceStartup - _lastResyncRequestTime < 3f) return;
+            _lastResyncRequestTime = Time.realtimeSinceStartup;
+            byte[] pkt = PacketCodec.Build(PacketType.RequestResync, null);
+            ActiveTransport.Send(pkt, reliable: true);
+            AddLog("Demande de resynchronisation envoyée à l'hôte...");
+        }
+
+        /// <summary>
+        /// Emergency anti-softlock recovery: unlocks movement/state, closes stuck letterbox/conversation,
+        /// restores Time.timeScale, and teleports local player next to partner if needed.
+        /// </summary>
+        public void EmergencyUnstickLocalPlayer()
+        {
+            try
+            {
+                Time.timeScale = 1f;
+                if (MonoSingleton<UINavigatorNew>.Instance != null)
+                {
+                    MonoSingleton<UINavigatorNew>.Instance.LockInput = false;
+                    MonoSingleton<UINavigatorNew>.Instance.LockNavigation = false;
+                    MonoSingleton<UINavigatorNew>.Instance.AllowInputOnlyFromPlayer = null;
+                }
+
+                if (MMConversation.isPlaying && MMConversation.mmConversation != null)
+                {
+                    MMConversation.mmConversation.Close(resetAnimation: true);
+                }
+                if (LetterBox.IsPlaying)
+                {
+                    LetterBox.Hide();
+                }
+
+                if (PlayerFarming.players != null && PlayerFarming.players.Count > 0)
+                {
+                    int localIdx = Role == NetRole.Client ? 1 : 0;
+                    int otherIdx = localIdx == 0 ? 1 : 0;
+                    if (localIdx < PlayerFarming.players.Count && PlayerFarming.players[localIdx] != null)
+                    {
+                        PlayerFarming me = PlayerFarming.players[localIdx];
+                        me.AbortGoTo();
+                        if (me.state != null)
+                        {
+                            me.state.LockStateChanges = false;
+                            me.state.CURRENT_STATE = StateMachine.State.Idle;
+                        }
+                        if (otherIdx < PlayerFarming.players.Count && PlayerFarming.players[otherIdx] != null && PlayerFarming.players[otherIdx].gameObject.activeInHierarchy)
+                        {
+                            me.transform.position = PlayerFarming.players[otherIdx].transform.position + new Vector3(1.2f, 0f, 0f);
+                        }
+                    }
+                }
+                AddLog("Personnage débloqué !");
+            }
+            catch (Exception ex)
+            {
+                AddLog($"Erreur déblocage : {ex.Message}");
             }
         }
 
@@ -388,17 +458,34 @@ namespace COTLOnlineCoop.Sync
             if (!IsConnectedSession)
                 return;
 
+            // Always keep game running when Alt-Tabbed during multiplayer so network never stalls!
+            if (!Application.runInBackground)
+            {
+                Application.runInBackground = true;
+            }
+
             // Keep CoopManager from ever auto-removing the remote Goat when no 2nd local gamepad is connected
             if (CoopManager.Instance != null)
             {
                 CoopManager.Instance.temporaryDisableRemoval = true;
             }
 
+            // On Client, never let UI menus lock out the Client's local controller
+            if (Role == NetRole.Client && MonoSingleton<UINavigatorNew>.Instance != null)
+            {
+                if (MonoSingleton<UINavigatorNew>.Instance.AllowInputOnlyFromPlayer != null &&
+                    MonoSingleton<UINavigatorNew>.Instance.AllowInputOnlyFromPlayer.isLamb)
+                {
+                    MonoSingleton<UINavigatorNew>.Instance.AllowInputOnlyFromPlayer = null;
+                }
+            }
+
             // Advance remote edge triggers once per Unity frame
             InputManager.Remote.BeginFrame();
 
-            // Capture local Rewired Player 0 inputs
-            InputManager.CaptureLocalFrame(IsOverlayBlockingGameplay);
+            // Capture local Rewired Player 0 inputs (pause inputs while game is paused locally or overlay open)
+            bool blockLocalCapture = IsOverlayBlockingGameplay || (Time.timeScale <= 0.01f && !MMConversation.isPlaying);
+            InputManager.CaptureLocalFrame(blockLocalCapture);
 
             // Keep remote player's keyboard/mouse flag updated for aiming
             UpdatePlayerKeyboardFlags();
@@ -444,6 +531,7 @@ namespace COTLOnlineCoop.Sync
                 if (IsPlayableScene(SceneManager.GetActiveScene().name))
                 {
                     FullSync?.TickHost(dt);
+                    AssistHostGoatPositionIfSnagged(Time.deltaTime);
                 }
 
                 _inventorySyncTimer += dt;
@@ -453,9 +541,46 @@ namespace COTLOnlineCoop.Sync
                     SendInventorySync();
                 }
             }
-            else if (Role == NetRole.Client && _hasWorldState)
+            else if (Role == NetRole.Client)
             {
-                SmoothReconcilePlayersOnClient(Time.deltaTime);
+                if (_hasWorldState)
+                {
+                    SmoothReconcilePlayersOnClient(Time.deltaTime);
+                }
+                FullSync?.TickClientSmooth(Time.deltaTime);
+            }
+        }
+
+        /// <summary>
+        /// If Host's Goat gets caught on a rock/fence corner while Client walked cleanly past it,
+        /// gently guide Host's Goat toward Client's reported position so the friend never gets snagged!
+        /// </summary>
+        private void AssistHostGoatPositionIfSnagged(float dt)
+        {
+            var rem = InputManager.Remote;
+            if (!rem.HasPlayerPos || Time.realtimeSinceStartup - rem.LastReceivedTime > 0.5f)
+                return;
+
+            if (PlayerFarming.players == null || PlayerFarming.players.Count < 2)
+                return;
+
+            PlayerFarming goat = PlayerFarming.players[1];
+            if (goat == null || !goat.gameObject.activeInHierarchy || goat.GoToAndStopping)
+                return;
+
+            if (goat.state != null && (goat.state.CURRENT_STATE == StateMachine.State.InActive ||
+                                       goat.state.CURRENT_STATE == StateMachine.State.CustomAnimation))
+                return;
+
+            Vector3 clientPos = new Vector3(rem.PlayerPos.x, rem.PlayerPos.y, goat.transform.position.z);
+            float dist = Vector3.Distance(goat.transform.position, clientPos);
+            if (dist > 6.0f && dist < 25.0f)
+            {
+                goat.transform.position = clientPos;
+            }
+            else if (dist > 2.2f && dist <= 6.0f)
+            {
+                goat.transform.position = Vector3.MoveTowards(goat.transform.position, clientPos, dt * 8f);
             }
         }
 
@@ -551,6 +676,19 @@ namespace COTLOnlineCoop.Sync
 
             try
             {
+                // Pre-agree on deterministic dungeon seed BEFORE entering any dungeon scene!
+                bool isDungeonScene = sceneName.IndexOf("Dungeon", StringComparison.OrdinalIgnoreCase) >= 0;
+                int agreedSeed = 0;
+                if (isDungeonScene)
+                {
+                    agreedSeed = UnityEngine.Random.Range(10000, int.MaxValue - 1);
+                    PendingDungeonSeed = agreedSeed;
+                }
+                else if (BiomeGenerator.Instance != null)
+                {
+                    agreedSeed = BiomeGenerator.Instance.Seed;
+                }
+
                 byte[] saveBytes = DataManager.Instance != null
                     ? MessagePackSerializer.Serialize(DataManager.Instance, MPSerialization.options)
                     : Array.Empty<byte>();
@@ -562,14 +700,14 @@ namespace COTLOnlineCoop.Sync
                     w.Write((int)effect);
                     w.Write(GameManager.CurrentDungeonFloor);
                     w.Write(GameManager.CurrentDungeonLayer);
-                    w.Write(BiomeGenerator.Instance != null);
-                    w.Write(BiomeGenerator.Instance != null ? BiomeGenerator.Instance.Seed : 0);
+                    w.Write(isDungeonScene || BiomeGenerator.Instance != null);
+                    w.Write(agreedSeed);
                     w.Write(saveBytes.Length);
                     if (saveBytes.Length > 0) w.Write(saveBytes);
                 });
 
                 ActiveTransport.Send(packet, reliable: true);
-                AddLog($"Transition scène -> {sceneName}");
+                AddLog($"Transition scène -> {sceneName}" + (isDungeonScene ? $" (seed={agreedSeed})" : ""));
             }
             catch (Exception ex)
             {
@@ -607,7 +745,8 @@ namespace COTLOnlineCoop.Sync
 
         private void SendWorldStateTick()
         {
-            if (!IsPlayableScene(SceneManager.GetActiveScene().name))
+            string sceneName = SceneManager.GetActiveScene().name;
+            if (!IsPlayableScene(sceneName))
                 return;
 
             PlayerSyncData lamb = CapturePlayerState(0);
@@ -616,6 +755,10 @@ namespace COTLOnlineCoop.Sync
             float gameTime = DataManager.Instance != null ? DataManager.Instance.CurrentGameTime : 0f;
             int dayIndex = DataManager.Instance != null ? DataManager.Instance.CurrentDayIndex : 0;
             bool doorsOpen = RoomLockController.DoorsOpen;
+            bool hasBiome = BiomeGenerator.Instance != null && BiomeGenerator.Instance.CurrentRoom != null;
+            int roomX = hasBiome ? BiomeGenerator.Instance.CurrentX : 0;
+            int roomY = hasBiome ? BiomeGenerator.Instance.CurrentY : 0;
+            bool inConv = MMConversation.isPlaying;
 
             byte[] packet = PacketCodec.Build(PacketType.WorldStateTick, w =>
             {
@@ -625,6 +768,11 @@ namespace COTLOnlineCoop.Sync
                 w.Write(dayIndex);
                 w.Write(Time.timeScale);
                 w.Write(doorsOpen);
+                w.Write(sceneName);
+                w.Write(hasBiome);
+                w.Write(roomX);
+                w.Write(roomY);
+                w.Write(inConv);
             });
 
             ActiveTransport.Send(packet, reliable: false);
@@ -719,6 +867,19 @@ namespace COTLOnlineCoop.Sync
                     AddLog($"{RemoteName} est prêt dans {sceneName} !");
                     break;
                 }
+                case PacketType.RequestResync:
+                {
+                    if (Role == NetRole.Host)
+                    {
+                        string curScene = SceneManager.GetActiveScene().name;
+                        if (IsPlayableScene(curScene))
+                        {
+                            AddLog($"Resynchronisation demandée par {RemoteName}...");
+                            SendWorldSnapshot(curScene);
+                        }
+                    }
+                    break;
+                }
                 case PacketType.WorldStateTick:
                 {
                     if (Role == NetRole.Client)
@@ -789,6 +950,16 @@ namespace COTLOnlineCoop.Sync
                 {
                     if (Role == NetRole.Client)
                         FullSync?.HandleCrusadeMapNode(r);
+                    break;
+                }
+                case PacketType.TrinketSync:
+                {
+                    FullSync?.HandleTrinketSync(r);
+                    break;
+                }
+                case PacketType.UpgradeUnlock:
+                {
+                    FullSync?.HandleUpgradeUnlock(r);
                     break;
                 }
                 case PacketType.SceneTransition:
@@ -960,6 +1131,11 @@ namespace COTLOnlineCoop.Sync
             int dayIndex = r.ReadInt32();
             float timeScale = r.ReadSingle();
             bool hostDoorsOpen = r.ReadBoolean();
+            string hostScene = r.ReadString();
+            bool hostHasBiome = r.ReadBoolean();
+            int hostRoomX = r.ReadInt32();
+            int hostRoomY = r.ReadInt32();
+            bool hostInConv = r.ReadBoolean();
             _hasWorldState = true;
 
             if (DataManager.Instance != null)
@@ -971,13 +1147,67 @@ namespace COTLOnlineCoop.Sync
                 DataManager.Instance.CurrentDayIndex = dayIndex;
             }
 
+            // Anti-softlock Watchdog 1: Scene mismatch auto-recovery
+            string myScene = SceneManager.GetActiveScene().name;
+            if (!MMTransition.IsPlaying && !string.IsNullOrEmpty(hostScene) && myScene != hostScene && IsPlayableScene(hostScene))
+            {
+                _sceneMismatchTimer += WorldStateInterval;
+                if (_sceneMismatchTimer > 4.0f)
+                {
+                    _sceneMismatchTimer = 0f;
+                    AddLog($"Désync de scène détectée (moi={myScene}, hôte={hostScene}) -> Resync auto !");
+                    RequestResyncFromHost();
+                }
+            }
+            else
+            {
+                _sceneMismatchTimer = 0f;
+            }
+
+            // Anti-softlock Watchdog 2: Dungeon room mismatch auto-recovery
+            if (hostHasBiome && !MMTransition.IsPlaying && BiomeGenerator.Instance != null && BiomeGenerator.Instance.CurrentRoom != null)
+            {
+                if (BiomeGenerator.Instance.CurrentX != hostRoomX || BiomeGenerator.Instance.CurrentY != hostRoomY)
+                {
+                    _roomMismatchTimer += WorldStateInterval;
+                    if (_roomMismatchTimer > 0.75f)
+                    {
+                        _roomMismatchTimer = 0f;
+                        ExecuteRemoteRoomChange(hostRoomX, hostRoomY);
+                    }
+                }
+                else
+                {
+                    _roomMismatchTimer = 0f;
+                }
+            }
+            else
+            {
+                _roomMismatchTimer = 0f;
+            }
+
+            // Anti-softlock Watchdog 3: Stuck conversation auto-close if Host already finished it
+            if (!hostInConv && MMConversation.isPlaying && MMConversation.mmConversation != null)
+            {
+                _convStuckTimer += WorldStateInterval;
+                if (_convStuckTimer > 2.0f)
+                {
+                    _convStuckTimer = 0f;
+                    try { MMConversation.mmConversation.Close(resetAnimation: true); } catch { }
+                }
+            }
+            else
+            {
+                _convStuckTimer = 0f;
+            }
+
             // Sync room completion doors on client if host cleared the room
             if (hostDoorsOpen && !RoomLockController.DoorsOpen && LocationManager.LocationIsDungeon(PlayerFarming.Location))
             {
                 try { RoomLockController.RoomCompleted(); } catch { }
             }
 
-            // Sync authoritative vitals & equipment immediately
+            // Sync authoritative vitals, equipment, and knockout state immediately
             ApplyAuthoritativeVitals(0, _latestLambState);
             ApplyAuthoritativeVitals(1, _latestGoatState);
         }
@@ -1232,6 +1462,24 @@ namespace COTLOnlineCoop.Sync
             else if (pf.playerRelic != null && pf.currentRelicType == targetRelic)
             {
                 pf.playerRelic.ChargedAmount = data.RelicCharge;
+            }
+
+            // Reconcile KnockOut / Revive state so a player never stays stuck downed or ghosted
+            if (data.IsKnockedOut != pf.IsKnockedOut && !IsApplyingRemoteCoopLifecycle)
+            {
+                IsApplyingRemoteCoopLifecycle = true;
+                try
+                {
+                    if (data.IsKnockedOut)
+                        CoopManager.KnockOutPlayer(pf);
+                    else
+                        CoopManager.WakeKnockedOutPlayer(pf, Mathf.Max(2f, data.HP));
+                }
+                catch { }
+                finally
+                {
+                    IsApplyingRemoteCoopLifecycle = false;
+                }
             }
         }
 
