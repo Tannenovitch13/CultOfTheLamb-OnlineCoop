@@ -1,0 +1,305 @@
+using System;
+using COTLOnlineCoop.Input;
+using COTLOnlineCoop.Sync;
+using HarmonyLib;
+using Lamb.UI;
+using Rewired;
+using UnityEngine;
+
+namespace COTLOnlineCoop.Patches
+{
+    /// <summary>
+    /// Harmony patches hooking Cult of the Lamb's native local co-op input pipeline (InputSource,
+    /// RewiredGameplayInputSource, GeneralInputSource, CoopManager, UICoopAssignController) so:
+    /// - Host controls Lamb (players[0]) locally and injects Client's remote inputs into Goat (players[1]).
+    /// - Client controls Goat (players[1]) locally using Rewired Player 0 and injects Host's inputs into Lamb (players[0]).
+    /// </summary>
+    [HarmonyPatch]
+    public static class InputPatches
+    {
+        private static bool IsActiveSession => MultiplayerManager.Instance != null && MultiplayerManager.Instance.IsConnectedSession;
+        private static bool IsUiBlockingInput => MultiplayerManager.Instance != null && MultiplayerManager.Instance.IsOverlayBlockingGameplay;
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(InputSource), "GetButtonDown", new Type[] { typeof(int), typeof(PlayerFarming) })]
+        private static bool Prefix_GetButtonDown(int button, PlayerFarming playerFarming, ref bool __result)
+        {
+            if (!IsActiveSession) return true;
+
+            var vim = MultiplayerManager.Instance.InputManager;
+            if (playerFarming == null)
+            {
+                // For global queries (like dialogue advance), combine local Player 0 + remote
+                Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
+                bool local = !IsUiBlockingInput && p0 != null && p0.GetButtonDown(button);
+                bool remote = button != 17 && button != 26 && vim.Remote.GetButtonDown(button);
+                __result = local || remote;
+                return false;
+            }
+
+            if (VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            {
+                __result = vim.Remote.GetButtonDown(button);
+                return false;
+            }
+
+            if (IsUiBlockingInput)
+            {
+                __result = false;
+                return false;
+            }
+
+            // Local controlled player (Host -> Lamb, Client -> Goat): always read local Rewired Player 0
+            Player localPlayer = VirtualInputManager.GetLocalRewiredPlayer();
+            __result = localPlayer != null && localPlayer.GetButtonDown(button);
+            return false;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(InputSource), "GetButtonHeld", new Type[] { typeof(int), typeof(PlayerFarming) })]
+        private static bool Prefix_GetButtonHeld(int button, PlayerFarming playerFarming, ref bool __result)
+        {
+            if (!IsActiveSession) return true;
+
+            var vim = MultiplayerManager.Instance.InputManager;
+            if (playerFarming == null)
+            {
+                Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
+                bool local = !IsUiBlockingInput && p0 != null && p0.GetButton(button);
+                bool remote = button != 17 && button != 26 && vim.Remote.GetButtonHeld(button);
+                __result = local || remote;
+                return false;
+            }
+
+            if (VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            {
+                __result = vim.Remote.GetButtonHeld(button);
+                return false;
+            }
+
+            if (IsUiBlockingInput)
+            {
+                __result = false;
+                return false;
+            }
+
+            Player localPlayer = VirtualInputManager.GetLocalRewiredPlayer();
+            __result = localPlayer != null && localPlayer.GetButton(button);
+            return false;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(InputSource), "GetButtonUp", new Type[] { typeof(int), typeof(PlayerFarming) })]
+        private static bool Prefix_GetButtonUp(int button, PlayerFarming playerFarming, ref bool __result)
+        {
+            if (!IsActiveSession) return true;
+
+            var vim = MultiplayerManager.Instance.InputManager;
+            if (playerFarming == null)
+            {
+                Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
+                bool local = !IsUiBlockingInput && p0 != null && p0.GetButtonUp(button);
+                bool remote = button != 17 && button != 26 && vim.Remote.GetButtonUp(button);
+                __result = local || remote;
+                return false;
+            }
+
+            if (VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            {
+                __result = vim.Remote.GetButtonUp(button);
+                return false;
+            }
+
+            if (IsUiBlockingInput)
+            {
+                __result = false;
+                return false;
+            }
+
+            Player localPlayer = VirtualInputManager.GetLocalRewiredPlayer();
+            __result = localPlayer != null && localPlayer.GetButtonUp(button);
+            return false;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(InputSource), "GetAxis", new Type[] { typeof(int), typeof(PlayerFarming) })]
+        private static bool Prefix_GetAxis(int axis, PlayerFarming playerFarming, ref float __result)
+        {
+            if (!IsActiveSession) return true;
+
+            var vim = MultiplayerManager.Instance.InputManager;
+            if (playerFarming == null)
+            {
+                Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
+                float local = (!IsUiBlockingInput && p0 != null) ? p0.GetAxis(axis) : 0f;
+                if (Mathf.Abs(local) > 0.05f)
+                {
+                    __result = local;
+                    return false;
+                }
+                __result = vim.Remote.GetAxis(axis);
+                return false;
+            }
+
+            if (VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            {
+                __result = vim.Remote.GetAxis(axis);
+                return false;
+            }
+
+            if (IsUiBlockingInput)
+            {
+                __result = 0f;
+                return false;
+            }
+
+            Player localPlayer = VirtualInputManager.GetLocalRewiredPlayer();
+            __result = localPlayer != null ? localPlayer.GetAxis(axis) : 0f;
+            return false;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(GeneralInputSource), nameof(GeneralInputSource.GetMousePosition))]
+        private static bool Prefix_GetMousePosition(PlayerFarming playerFarming, ref Vector2 __result)
+        {
+            if (!IsActiveSession) return true;
+
+            var vim = MultiplayerManager.Instance.InputManager;
+            if (playerFarming != null && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            {
+                __result = vim.GetRemoteAimScreenPosition();
+                return false;
+            }
+
+            Player localPlayer = VirtualInputManager.GetLocalRewiredPlayer();
+            if (localPlayer != null && localPlayer.controllers.Mouse != null)
+            {
+                __result = localPlayer.controllers.Mouse.screenPosition;
+                return false;
+            }
+
+            __result = UnityEngine.Input.mousePosition;
+            return false;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(GeneralInputSource), nameof(GeneralInputSource.InputIsController), new Type[] { typeof(PlayerFarming) })]
+        private static bool Prefix_InputIsController(PlayerFarming playerFarming, ref bool __result)
+        {
+            if (!IsActiveSession) return true;
+
+            var vim = MultiplayerManager.Instance.InputManager;
+            if (playerFarming != null && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            {
+                __result = !vim.Remote.UsingMouse;
+                return false;
+            }
+
+            Player localPlayer = VirtualInputManager.GetLocalRewiredPlayer();
+            if (localPlayer != null)
+            {
+                Controller last = localPlayer.controllers.GetLastActiveController();
+                __result = last != null && last.type == ControllerType.Joystick;
+                return false;
+            }
+
+            return true;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(GeneralInputSource), nameof(GeneralInputSource.GetAnyButton))]
+        private static bool Prefix_GetAnyButton(PlayerFarming playerFarming, ref bool __result)
+        {
+            if (!IsActiveSession) return true;
+
+            var vim = MultiplayerManager.Instance.InputManager;
+            if (playerFarming != null && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            {
+                __result = vim.Remote.GetAnyButtonHeld();
+                return false;
+            }
+
+            return true;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(RewiredGameplayInputSource), nameof(RewiredGameplayInputSource.GetAnyButtonDownExcludingMouse))]
+        private static bool Prefix_GetAnyButtonDownExcludingMouse(PlayerFarming playerFarming, ref bool __result)
+        {
+            if (!IsActiveSession) return true;
+
+            var vim = MultiplayerManager.Instance.InputManager;
+            if (playerFarming != null && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            {
+                __result = vim.Remote.GetAnyButtonDown();
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Prevent binding-overlap checks from blocking remote player attacks/dodges
+        /// because remote players use logical action IDs, not local controller bindings.
+        /// </summary>
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(RewiredGameplayInputSource), "OverlapsWithBinding")]
+        private static bool Prefix_OverlapsWithBinding(PlayerFarming playerFarming, ref bool __result)
+        {
+            if (!IsActiveSession) return true;
+
+            if (playerFarming != null && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            {
+                __result = false;
+                return false;
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Ensure both Lamb and Goat have valid keyboard/mouse aiming flags and Rewired players
+        /// even when neither PC has 2 physical controllers plugged in!
+        /// </summary>
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(CoopManager), nameof(CoopManager.RefreshCoopPlayerRewired))]
+        private static void Postfix_RefreshCoopPlayerRewired()
+        {
+            if (!IsActiveSession) return;
+
+            Player p0 = VirtualInputManager.GetLocalRewiredPlayer();
+            if (p0 == null) return;
+
+            var vim = MultiplayerManager.Instance.InputManager;
+            for (int i = 0; i < PlayerFarming.playersCount; i++)
+            {
+                PlayerFarming pf = PlayerFarming.players[i];
+                if (pf == null || !pf.gameObject.activeSelf) continue;
+
+                if (VirtualInputManager.IsLocalControlledPlayer(pf))
+                {
+                    pf.rewiredPlayer = p0;
+                    pf.canUseKeyboard = p0.controllers.hasKeyboard;
+                }
+                else
+                {
+                    pf.canUseKeyboard = vim.Remote.UsingMouse;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Prevent the game from resetting Rewired back to solo play while an online session is active.
+        /// </summary>
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(UICoopAssignController), nameof(UICoopAssignController.SetInputForSoloPlay))]
+        private static bool Prefix_SetInputForSoloPlay()
+        {
+            if (IsActiveSession)
+            {
+                return false;
+            }
+            return true;
+        }
+    }
+}
