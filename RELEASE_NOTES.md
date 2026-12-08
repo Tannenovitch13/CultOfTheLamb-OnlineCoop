@@ -1,19 +1,16 @@
-# Cult of the Lamb — Co-op En Ligne (`COTLOnlineCoop` v2.1.0)
+# Cult of the Lamb — Co-op En Ligne (`COTLOnlineCoop` v2.1.1)
 
-## Nouveauté v2.1.0 — Auto-Updater GitHub intégré !
+## Correctifs majeurs v2.1.1
 
-- **Vérification automatique au lancement** : le mod interroge automatiquement les Releases GitHub (`Tannenovitch13/CultOfTheLamb-OnlineCoop`) en arrière-plan au démarrage du jeu.
-- **Téléchargement & installation automatiques** : dès qu'une nouvelle version sort, le mod télécharge l'archive `ModOnly.zip`, vérifie la DLL, remplace proprement l'ancienne version (renommée en `.old` puis nettoyée au redémarrage suivant) et affiche une notification dans le bandeau en haut à gauche et dans le menu `F8` avec un bouton **Quitter pour appliquer**.
-- **Contrôles manuels dans le menu `F8`** : case à cocher **Auto-install**, bouton **Vérifier MAJ**, bouton **Installer** et raccourci **GitHub** (également configurable dans `BepInEx/config/com.cotl.onlinecoop.cfg`).
+- **Correction de la Chèvre invisible côté Hôte** : `PlayerFarming.Update()` supprimait automatiquement la Chèvre (`CoopManager.RemovePlayerFromMenu()`) juste après l'animation d'apparition dès que le PC de l'Hôte n'avait pas de 2e manette physique branchée. Le mod bloque désormais cette suppression automatique et surveille en continu que la Chèvre reste visible et active.
+- **Le Client (Chèvre) peut maintenant couper du bois, miner la pierre, interagir et construire !**
+  - Les interactions de la Chèvre (`Interactor.Interact`) ne sont plus bloquées côté Client et sont relayées à l'Hôte.
+  - Synchronisation **bidirectionnelle** des structures (`StructureEvent` Hôte ↔ Client) : le Client peut ouvrir le menu de construction dans la Base et poser/déplacer/supprimer des bâtiments, qui se synchronisent instantanément chez l'Hôte.
+  - Les touches de navigation dans les menus et le mode construction (`UIMenuBase` / `PlacementRegion`) utilisent toujours les contrôles locaux du joueur actif.
+- **Diagnostic en direct dans le menu `F8`** : affichage des axes d'entrées distantes reçus en temps réel.
+- **Correction `BufferScene`** : évite une initialisation prématurée du Client pendant les transitions internes d'Unity.
 
-## Inclus depuis v2.0.1
+## Installation / Mise à jour
 
-- **Détection automatique des vraies adresses IP** (Internet/Publique + ouverture automatique du port TCP `7777` via **UPnP**, IP **VPN** Tailscale/Radmin/Hamachi/ZeroTier, et IP **LAN**).
-- **Steam P2P** (invitations d'amis via l'overlay Steam, aucune ouverture de port requise).
-- **Synchronisation autoritative complète** : joueurs (Agneau + Chèvre, clavier/souris ou manette pour les 2), attaques/malédictions/reliques, dégâts & destructibles, ennemis & boss (positions + animations Spine), projectiles, loot/pickups, adeptes, Foi, structures, interactions, dialogues, donjons déterministes (même seed) et carte de croisade.
-
-## Installation rapide
-
-1. Téléchargez **`COTLOnlineCoop-v2.1.0-Complete-WithBepInEx.zip`** (ou `COTLOnlineCoop-v2.1.0-ModOnly.zip` si vous avez déjà BepInEx 5).
-2. Extrayez dans le dossier du jeu (`...\steamapps\common\Cult of the Lamb\`).
-3. Lancez le jeu et appuyez sur **`F8`**. Les futures mises à jour se feront ensuite automatiquement !
+- Si vous êtes déjà en **v2.1.0**, l'**Auto-Updater** télécharge et installe **v2.1.1** automatiquement au lancement (puis relancez le jeu).
+- Sinon, téléchargez **`COTLOnlineCoop-v2.1.1-Complete-WithBepInEx.zip`** (ou **`COTLOnlineCoop-v2.1.1-ModOnly.zip`**) et extrayez dans `...\steamapps\common\Cult of the Lamb\`.

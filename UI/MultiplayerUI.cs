@@ -184,8 +184,10 @@ namespace COTLOnlineCoop.UI
                 GUILayout.Label($"Partenaire : {mgr.RemoteName}  |  Ping : {mgr.PingMs} ms  |  Joueurs : {PlayerFarming.playersCount}");
                 if (mgr.FullSync != null)
                 {
-                    GUILayout.Label($"Sync live — Ennemis: {mgr.FullSync.SyncedEnemiesCount} | Projectiles: {mgr.FullSync.SyncedProjectilesCount} | Loot: {mgr.FullSync.SyncedPickupsCount} | Adeptes: {mgr.FullSync.SyncedFollowersCount}");
+                    GUILayout.Label($"Sync — Ennemis: {mgr.FullSync.SyncedEnemiesCount} | Proj: {mgr.FullSync.SyncedProjectilesCount} | Loot: {mgr.FullSync.SyncedPickupsCount} | Adeptes: {mgr.FullSync.SyncedFollowersCount}");
                 }
+                var rem = mgr.InputManager.Remote;
+                GUILayout.Label($"Entrées distantes : ({rem.Horizontal:F2}, {rem.Vertical:F2}) | Souris: {(rem.UsingMouse ? "Oui" : "Manette")}");
             }
             GUILayout.EndVertical();
 

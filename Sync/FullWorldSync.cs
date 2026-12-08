@@ -81,20 +81,20 @@ namespace COTLOnlineCoop.Sync
         {
             if (_structureEventsWired) return;
             _structureEventsWired = true;
-            StructureManager.OnStructureAdded = (StructureManager.StructureChanged)Delegate.Combine(StructureManager.OnStructureAdded, new StructureManager.StructureChanged(OnHostStructureAdded));
-            StructureManager.OnStructureRemoved = (StructureManager.StructureChanged)Delegate.Combine(StructureManager.OnStructureRemoved, new StructureManager.StructureChanged(OnHostStructureRemoved));
-            StructureManager.OnStructureMoved = (StructureManager.StructureChanged)Delegate.Combine(StructureManager.OnStructureMoved, new StructureManager.StructureChanged(OnHostStructureMoved));
-            StructureManager.OnStructureUpgraded = (StructureManager.StructureChanged)Delegate.Combine(StructureManager.OnStructureUpgraded, new StructureManager.StructureChanged(OnHostStructureUpgraded));
+            StructureManager.OnStructureAdded = (StructureManager.StructureChanged)Delegate.Combine(StructureManager.OnStructureAdded, new StructureManager.StructureChanged(OnStructureAdded));
+            StructureManager.OnStructureRemoved = (StructureManager.StructureChanged)Delegate.Combine(StructureManager.OnStructureRemoved, new StructureManager.StructureChanged(OnStructureRemoved));
+            StructureManager.OnStructureMoved = (StructureManager.StructureChanged)Delegate.Combine(StructureManager.OnStructureMoved, new StructureManager.StructureChanged(OnStructureMoved));
+            StructureManager.OnStructureUpgraded = (StructureManager.StructureChanged)Delegate.Combine(StructureManager.OnStructureUpgraded, new StructureManager.StructureChanged(OnStructureUpgraded));
         }
 
         public void UnwireStaticEvents()
         {
             if (!_structureEventsWired) return;
             _structureEventsWired = false;
-            StructureManager.OnStructureAdded = (StructureManager.StructureChanged)Delegate.Remove(StructureManager.OnStructureAdded, new StructureManager.StructureChanged(OnHostStructureAdded));
-            StructureManager.OnStructureRemoved = (StructureManager.StructureChanged)Delegate.Remove(StructureManager.OnStructureRemoved, new StructureManager.StructureChanged(OnHostStructureRemoved));
-            StructureManager.OnStructureMoved = (StructureManager.StructureChanged)Delegate.Remove(StructureManager.OnStructureMoved, new StructureManager.StructureChanged(OnHostStructureMoved));
-            StructureManager.OnStructureUpgraded = (StructureManager.StructureChanged)Delegate.Remove(StructureManager.OnStructureUpgraded, new StructureManager.StructureChanged(OnHostStructureUpgraded));
+            StructureManager.OnStructureAdded = (StructureManager.StructureChanged)Delegate.Remove(StructureManager.OnStructureAdded, new StructureManager.StructureChanged(OnStructureAdded));
+            StructureManager.OnStructureRemoved = (StructureManager.StructureChanged)Delegate.Remove(StructureManager.OnStructureRemoved, new StructureManager.StructureChanged(OnStructureRemoved));
+            StructureManager.OnStructureMoved = (StructureManager.StructureChanged)Delegate.Remove(StructureManager.OnStructureMoved, new StructureManager.StructureChanged(OnStructureMoved));
+            StructureManager.OnStructureUpgraded = (StructureManager.StructureChanged)Delegate.Remove(StructureManager.OnStructureUpgraded, new StructureManager.StructureChanged(OnStructureUpgraded));
         }
 
         public void ResetSceneCaches()
@@ -990,14 +990,14 @@ namespace COTLOnlineCoop.Sync
             }
         }
 
-        private void OnHostStructureAdded(StructuresData data) => BroadcastStructureEvent(StructureEventKind.Added, data);
-        private void OnHostStructureRemoved(StructuresData data) => BroadcastStructureEvent(StructureEventKind.Removed, data);
-        private void OnHostStructureMoved(StructuresData data) => BroadcastStructureEvent(StructureEventKind.Moved, data);
-        private void OnHostStructureUpgraded(StructuresData data) => BroadcastStructureEvent(StructureEventKind.Upgraded, data);
+        private void OnStructureAdded(StructuresData data) => BroadcastStructureEvent(StructureEventKind.Added, data);
+        private void OnStructureRemoved(StructuresData data) => BroadcastStructureEvent(StructureEventKind.Removed, data);
+        private void OnStructureMoved(StructuresData data) => BroadcastStructureEvent(StructureEventKind.Moved, data);
+        private void OnStructureUpgraded(StructuresData data) => BroadcastStructureEvent(StructureEventKind.Upgraded, data);
 
         private void BroadcastStructureEvent(StructureEventKind kind, StructuresData data)
         {
-            if (data == null || !_mgr.IsConnectedSession || _mgr.Role != NetRole.Host)
+            if (data == null || !_mgr.IsConnectedSession || IsApplyingRemoteStructure)
                 return;
 
             try
@@ -1082,7 +1082,11 @@ namespace COTLOnlineCoop.Sync
 
         public void BroadcastInteraction(Interaction interaction, StateMachine state)
         {
-            if (interaction == null || !_mgr.IsConnectedSession || _mgr.Role != NetRole.Host)
+            if (interaction == null || !_mgr.IsConnectedSession || IsApplyingRemoteInteraction)
+                return;
+
+            // Do not broadcast opening the Build Menu to the other player's screen — structures themselves sync via StructureEvent!
+            if (interaction is Interaction_PlacementRegion)
                 return;
 
             PlayerFarming pf = state != null ? state.GetComponent<PlayerFarming>() : null;

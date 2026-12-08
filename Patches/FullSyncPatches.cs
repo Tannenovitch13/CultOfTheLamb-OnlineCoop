@@ -223,26 +223,38 @@ namespace COTLOnlineCoop.Patches
 
         #endregion
 
-        #region 5. World Interactions (Chests, Shrines, Crops, Podiums, Followers)
+        #region 5. World Interactions (Chests, Shrines, Trees, Rocks, Crops, Podiums, Followers)
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(Interactor), "Interact", new Type[] { typeof(Interaction) })]
         private static bool Prefix_InteractorInteract(Interactor __instance, Interaction interaction)
         {
-            if (interaction == null || Sync == null || !Mgr.SyncInteractions)
+            if (interaction == null || Sync == null || !Mgr.SyncInteractions || Sync.IsApplyingRemoteInteraction)
                 return true;
+
+            StateMachine sm = __instance != null ? __instance.GetComponent<StateMachine>() : null;
+            PlayerFarming pf = sm != null ? sm.GetComponent<PlayerFarming>() : null;
 
             if (IsHost)
             {
-                StateMachine sm = __instance != null ? __instance.GetComponent<StateMachine>() : null;
-                Sync.BroadcastInteraction(interaction, sm);
+                // Host broadcasts Lamb's interactions (player 0) to Client so Client sees Lamb chop/mine/open chests.
+                // (Goat's interactions already run locally on Client and sync back via StructureEvent/PickupSpawn.)
+                if (pf == null || pf.isLamb)
+                {
+                    Sync.BroadcastInteraction(interaction, sm);
+                }
                 return true;
             }
 
-            if (IsClient && !Sync.IsApplyingRemoteInteraction)
+            if (IsClient)
             {
-                // Client's interact button is already forwarded to Host's Goat via InputPatches;
-                // Host executes the interaction authoritatively and mirrors it back via InteractionEvent!
+                // Allow Client's local Goat (players[1]) to freely chop trees, mine rocks, open Build Menu, and interact!
+                // Also relay Goat's world interaction directly to Host so Host mirrors it even with slight position offset.
+                if (pf != null && !pf.isLamb)
+                {
+                    Sync.BroadcastInteraction(interaction, sm);
+                    return true;
+                }
                 return false;
             }
 

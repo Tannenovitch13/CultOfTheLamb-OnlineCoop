@@ -20,6 +20,23 @@ namespace COTLOnlineCoop.Patches
         private static bool IsActiveSession => MultiplayerManager.Instance != null && MultiplayerManager.Instance.IsConnectedSession;
         private static bool IsUiBlockingInput => MultiplayerManager.Instance != null && MultiplayerManager.Instance.IsOverlayBlockingGameplay;
 
+        private static bool IsLocalUiAction(int actionId)
+        {
+            // UI & Build placement actions should always use the local player's own keyboard/gamepad when a menu or build mode is open
+            if (actionId == 51 || actionId == 69 || actionId == 70)
+                return true;
+
+            if (actionId == 34 || actionId == 35 || actionId == 38 || actionId == 39 ||
+                actionId == 43 || actionId == 44 || actionId == 56)
+            {
+                if (UIMenuBase.ActiveMenus != null && UIMenuBase.ActiveMenus.Count > 0)
+                    return true;
+                if (PlacementRegion.Instance != null && PlacementRegion.Instance.PlacementGameObject != null)
+                    return true;
+            }
+            return false;
+        }
+
         [HarmonyPrefix]
         [HarmonyPatch(typeof(InputSource), "GetButtonDown", new Type[] { typeof(int), typeof(PlayerFarming) })]
         private static bool Prefix_GetButtonDown(int button, PlayerFarming playerFarming, ref bool __result)
@@ -37,7 +54,7 @@ namespace COTLOnlineCoop.Patches
                 return false;
             }
 
-            if (VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            if (!IsLocalUiAction(button) && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
             {
                 __result = vim.Remote.GetButtonDown(button);
                 return false;
@@ -71,7 +88,7 @@ namespace COTLOnlineCoop.Patches
                 return false;
             }
 
-            if (VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            if (!IsLocalUiAction(button) && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
             {
                 __result = vim.Remote.GetButtonHeld(button);
                 return false;
@@ -104,7 +121,7 @@ namespace COTLOnlineCoop.Patches
                 return false;
             }
 
-            if (VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            if (!IsLocalUiAction(button) && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
             {
                 __result = vim.Remote.GetButtonUp(button);
                 return false;
@@ -141,7 +158,7 @@ namespace COTLOnlineCoop.Patches
                 return false;
             }
 
-            if (VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
+            if (!IsLocalUiAction(axis) && VirtualInputManager.IsRemoteControlledPlayer(playerFarming))
             {
                 __result = vim.Remote.GetAxis(axis);
                 return false;
@@ -294,6 +311,33 @@ namespace COTLOnlineCoop.Patches
         [HarmonyPrefix]
         [HarmonyPatch(typeof(UICoopAssignController), nameof(UICoopAssignController.SetInputForSoloPlay))]
         private static bool Prefix_SetInputForSoloPlay()
+        {
+            if (IsActiveSession)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// CRITICAL FIX: PlayerFarming.Update() automatically calls CoopManager.RemovePlayerFromMenu()
+        /// whenever Player 2 (Goat) has 0 local physical joysticks and no local keyboard!
+        /// Block automatic removal while an online co-op session is active so the remote Goat stays spawned.
+        /// </summary>
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(CoopManager), nameof(CoopManager.RemovePlayerFromMenu))]
+        private static bool Prefix_RemovePlayerFromMenu()
+        {
+            if (IsActiveSession)
+            {
+                return false;
+            }
+            return true;
+        }
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(CoopManager), nameof(CoopManager.RemoveCoopPlayer))]
+        private static bool Prefix_RemoveCoopPlayer()
         {
             if (IsActiveSession)
             {

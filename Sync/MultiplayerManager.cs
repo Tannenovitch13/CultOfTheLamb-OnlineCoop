@@ -72,6 +72,7 @@ namespace COTLOnlineCoop.Sync
         private float _worldStateTimer;
         private float _inventorySyncTimer;
         private float _pingTimer;
+        private float _goatWatchdogTimer;
         private float _lastPingSentTime;
 
         private const float InputSendInterval = 1f / 30f;    // 30 Hz
@@ -196,6 +197,11 @@ namespace COTLOnlineCoop.Sync
             SteamTransport?.Disconnect();
             TcpTransport?.Disconnect();
 
+            if (CoopManager.Instance != null)
+            {
+                CoopManager.Instance.temporaryDisableRemoval = false;
+            }
+
             if (previousRole == NetRole.Host && CoopManager.CoopActive && PlayerFarming.playersCount > 1)
             {
                 AddLog("Session arrêtée. La Chèvre reste locale ou peut être retirée via le menu.");
@@ -259,8 +265,8 @@ namespace COTLOnlineCoop.Sync
                 if (IsPlayableScene(activeScene))
                 {
                     AddLog($"Synchronisation du monde vers {RemoteName} ({activeScene})...");
-                    EnsureGoatSpawned(playEffects: true);
-                    StartCoroutine(SendWorldSnapshotDelayed(0.35f));
+                    EnsureGoatSpawned(playEffects: false);
+                    StartCoroutine(SendWorldSnapshotDelayed(0.45f));
                 }
                 else
                 {
@@ -382,6 +388,12 @@ namespace COTLOnlineCoop.Sync
             if (!IsConnectedSession)
                 return;
 
+            // Keep CoopManager from ever auto-removing the remote Goat when no 2nd local gamepad is connected
+            if (CoopManager.Instance != null)
+            {
+                CoopManager.Instance.temporaryDisableRemoval = true;
+            }
+
             // Advance remote edge triggers once per Unity frame
             InputManager.Remote.BeginFrame();
 
@@ -392,6 +404,17 @@ namespace COTLOnlineCoop.Sync
             UpdatePlayerKeyboardFlags();
 
             float dt = Time.unscaledDeltaTime;
+
+            // Watchdog: ensure Goat stays alive & visible on both Host and Client in playable scenes
+            _goatWatchdogTimer += dt;
+            if (_goatWatchdogTimer >= 1.5f)
+            {
+                _goatWatchdogTimer = 0f;
+                if (IsPlayableScene(SceneManager.GetActiveScene().name) && PlayerFarming.playersCount >= 1)
+                {
+                    EnsureGoatSpawned(playEffects: false);
+                }
+            }
 
             // Send local input frame at 30 Hz (or immediately on button edge)
             _inputSendTimer += dt;
@@ -746,13 +769,13 @@ namespace COTLOnlineCoop.Sync
                 }
                 case PacketType.StructureEvent:
                 {
-                    if (Role == NetRole.Client)
-                        FullSync?.HandleStructureEvent(r);
+                    // Bidirectional: both Host and Client can build, chop trees, mine rocks, and move structures!
+                    FullSync?.HandleStructureEvent(r);
                     break;
                 }
                 case PacketType.InteractionEvent:
                 {
-                    if (Role == NetRole.Client && SyncInteractions)
+                    if (SyncInteractions)
                         FullSync?.HandleInteraction(r);
                     break;
                 }
@@ -1233,9 +1256,22 @@ namespace COTLOnlineCoop.Sync
         public void EnsureGoatSpawned(bool playEffects)
         {
             if (CoopManager.Instance == null) return;
-            if (PlayerFarming.playersCount >= 2 && PlayerFarming.players.Count >= 2 && PlayerFarming.players[1] != null && PlayerFarming.players[1].gameObject.activeSelf)
+            CoopManager.Instance.temporaryDisableRemoval = true;
+
+            if (PlayerFarming.players != null && PlayerFarming.players.Count >= 2 && PlayerFarming.players[1] != null)
             {
+                PlayerFarming goat = PlayerFarming.players[1];
                 CoopManager.CoopActive = true;
+                if (!goat.gameObject.activeSelf && !CoopManager.Instance.IsSpawningPlayer)
+                {
+                    goat.gameObject.SetActive(true);
+                    if (goat.Spine != null)
+                    {
+                        var mr = goat.Spine.GetComponent<MeshRenderer>();
+                        if (mr != null) mr.enabled = true;
+                    }
+                    PlayerFarming.RefreshPlayersCount(initPlayers: false);
+                }
                 CoopManager.RefreshCoopPlayerRewired();
                 return;
             }
@@ -1251,7 +1287,11 @@ namespace COTLOnlineCoop.Sync
         {
             if (string.IsNullOrEmpty(sceneName)) return false;
             string lower = sceneName.ToLowerInvariant();
-            return !lower.Contains("main menu") && !lower.Contains("load") && !lower.Contains("splash") && !lower.Contains("quote");
+            return !lower.Contains("main menu")
+                && !lower.Contains("load")
+                && !lower.Contains("splash")
+                && !lower.Contains("quote")
+                && !lower.Contains("buffer");
         }
 
         #endregion
