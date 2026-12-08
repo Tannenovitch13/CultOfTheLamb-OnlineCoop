@@ -410,6 +410,7 @@ namespace COTLOnlineCoop.Network
 
         public void Disconnect()
         {
+            bool wasActive = IsActive || IsConnected || _lobbyId.IsValid();
             CloseRemotePeer();
             if (_lobbyId.IsValid() && IsSteamAvailable())
             {
@@ -417,7 +418,14 @@ namespace COTLOnlineCoop.Network
             }
             _lobbyId = CSteamID.Nil;
             IsActive = false;
-            SetStatus("Déconnecté");
+            if (wasActive)
+            {
+                SetStatus("Déconnecté");
+            }
+            else
+            {
+                StatusText = "Déconnecté";
+            }
         }
 
         public void Dispose()

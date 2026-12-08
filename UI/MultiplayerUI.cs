@@ -310,17 +310,76 @@ namespace COTLOnlineCoop.UI
 
             if (mgr.Role == NetRole.Host)
             {
-                if (!string.IsNullOrEmpty(mgr.ActiveTransport.SessionAddress))
+                if (mgr.SelectedTransport == TransportKind.SteamP2P)
                 {
+                    if (!string.IsNullOrEmpty(mgr.ActiveTransport.SessionAddress))
+                    {
+                        GUILayout.BeginHorizontal();
+                        GUILayout.Label("Lobby ID:", GUILayout.Width(82));
+                        GUILayout.TextField(mgr.ActiveTransport.SessionAddress);
+                        if (GUILayout.Button("Copier", GUILayout.Width(65)))
+                        {
+                            GUIUtility.systemCopyBuffer = mgr.ActiveTransport.SessionAddress;
+                            mgr.AddLog("Lobby ID copié dans le presse-papiers !");
+                        }
+                        GUILayout.EndHorizontal();
+                    }
+                }
+                else if (mgr.TcpTransport != null)
+                {
+                    var tcp = mgr.TcpTransport;
+
+                    // Public Internet IP
                     GUILayout.BeginHorizontal();
-                    GUILayout.Label(mgr.SelectedTransport == TransportKind.SteamP2P ? "Lobby ID:" : "Écoute:", GUILayout.Width(68));
-                    GUILayout.TextField(mgr.ActiveTransport.SessionAddress);
+                    GUILayout.Label("IP Internet:", GUILayout.Width(82));
+                    string pubDisplay = !string.IsNullOrEmpty(tcp.PublicAddress) ? tcp.PublicAddress : "Détection en cours...";
+                    GUILayout.TextField(pubDisplay);
+                    GUI.enabled = !string.IsNullOrEmpty(tcp.PublicAddress);
                     if (GUILayout.Button("Copier", GUILayout.Width(65)))
                     {
-                        GUIUtility.systemCopyBuffer = mgr.ActiveTransport.SessionAddress;
-                        mgr.AddLog("Adresse / Lobby ID copié dans le presse-papiers !");
+                        GUIUtility.systemCopyBuffer = tcp.PublicAddress;
+                        mgr.AddLog($"IP Internet copiée : {tcp.PublicAddress}");
                     }
+                    GUI.enabled = true;
                     GUILayout.EndHorizontal();
+
+                    // LAN / VPN IPs
+                    if (tcp.DetectedAddresses != null && tcp.DetectedAddresses.Count > 0)
+                    {
+                        foreach (var addr in tcp.DetectedAddresses)
+                        {
+                            string full = $"{addr.Ip}:{tcp.ListeningPort}";
+                            GUILayout.BeginHorizontal();
+                            GUILayout.Label(addr.Label + ":", GUILayout.Width(115));
+                            GUILayout.TextField(full);
+                            if (GUILayout.Button("Copier", GUILayout.Width(65)))
+                            {
+                                GUIUtility.systemCopyBuffer = full;
+                                mgr.AddLog($"Adresse copiée : {full}");
+                            }
+                            GUILayout.EndHorizontal();
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(tcp.LanAddress))
+                    {
+                        GUILayout.BeginHorizontal();
+                        GUILayout.Label("IP LAN:", GUILayout.Width(82));
+                        GUILayout.TextField(tcp.LanAddress);
+                        if (GUILayout.Button("Copier", GUILayout.Width(65)))
+                        {
+                            GUIUtility.systemCopyBuffer = tcp.LanAddress;
+                            mgr.AddLog($"IP LAN copiée : {tcp.LanAddress}");
+                        }
+                        GUILayout.EndHorizontal();
+                    }
+
+                    if (!string.IsNullOrEmpty(tcp.UpnpStatus))
+                    {
+                        Color prev = GUI.color;
+                        GUI.color = tcp.UpnpSucceeded ? new Color(0.55f, 1f, 0.6f) : new Color(1f, 0.85f, 0.45f);
+                        GUILayout.Label(tcp.UpnpStatus);
+                        GUI.color = prev;
+                    }
                 }
 
                 GUILayout.BeginHorizontal();
