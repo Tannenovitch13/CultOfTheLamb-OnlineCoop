@@ -27,6 +27,7 @@ namespace COTLOnlineCoop.UI
         private Texture2D _boxTex;
         private Texture2D _badgeTex;
         private bool _stylesInit;
+        private float _nextInjectorScanTime;
 
         private void Update()
         {
@@ -39,7 +40,14 @@ namespace COTLOnlineCoop.UI
                     Cursor.visible = true;
                     Cursor.lockState = CursorLockMode.None;
                     MultiplayerManager.Instance?.RefreshDiscoveredLobbies();
+                    Plugin.RefreshInjectorConflictCheck();
                 }
+            }
+
+            if (!Plugin.WeModDetected && Time.realtimeSinceStartup >= _nextInjectorScanTime)
+            {
+                _nextInjectorScanTime = Time.realtimeSinceStartup + 10f;
+                Plugin.RefreshInjectorConflictCheck();
             }
 
             if (MultiplayerManager.Instance != null)
@@ -50,7 +58,7 @@ namespace COTLOnlineCoop.UI
 
         private void InitStyles()
         {
-            if (_stylesInit) return;
+            if (_stylesInit && _bgTex != null && _boxTex != null && _badgeTex != null) return;
             _stylesInit = true;
 
             _bgTex = MakeTex(2, 2, new Color(0.09f, 0.07f, 0.09f, 0.94f));
@@ -93,6 +101,7 @@ namespace COTLOnlineCoop.UI
             var pix = new Color[width * height];
             for (int i = 0; i < pix.Length; i++) pix[i] = col;
             var result = new Texture2D(width, height);
+            result.hideFlags = HideFlags.HideAndDontSave;
             result.SetPixels(pix);
             result.Apply();
             return result;
@@ -143,7 +152,12 @@ namespace COTLOnlineCoop.UI
                 badgeText += $" | MAJ v{updater.LatestVersion} dispo !";
             }
 
-            GUI.Box(new Rect(10f, 10f, Mathf.Min(640f, badgeText.Length * 7.6f + 24f), 26f), badgeText, _badgeStyle);
+            if (Plugin.WeModDetected)
+            {
+                badgeText += " | ! WeMod détecté (risque crash)";
+            }
+
+            GUI.Box(new Rect(10f, 10f, Mathf.Min(720f, badgeText.Length * 7.6f + 24f), 26f), badgeText, _badgeStyle);
 
             if (!_menuOpen)
                 return;
@@ -161,6 +175,19 @@ namespace COTLOnlineCoop.UI
             var mgr = MultiplayerManager.Instance;
 
             GUILayout.Space(4);
+
+            if (Plugin.WeModDetected)
+            {
+                GUILayout.BeginVertical(_boxStyle);
+                Color prevCol = GUI.color;
+                GUI.color = new Color(1f, 0.35f, 0.35f);
+                GUILayout.Label("ALERTE COMPATIBILITÉ : WeMod est injecté dans le jeu !");
+                GUI.color = new Color(1f, 0.78f, 0.55f);
+                GUILayout.Label("WeMod modifie la mémoire JIT en conflit avec BepInEx/Harmony (crash 0xc0000005). Fermez WeMod puis relancez Cult of the Lamb.");
+                GUI.color = prevCol;
+                GUILayout.EndVertical();
+                GUILayout.Space(4);
+            }
 
             // Transport selector
             GUILayout.BeginHorizontal();
