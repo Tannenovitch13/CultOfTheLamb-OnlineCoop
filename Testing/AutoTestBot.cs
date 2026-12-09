@@ -110,7 +110,7 @@ namespace COTLOnlineCoop.Testing
             }
 
             LogLine($"--- STAGE: {stage} ---");
-            LogLine($"Scene={scene} Loc={PlayerFarming.Location} TransitionPlaying={MMTransition.IsPlaying} TimeScale={Time.timeScale:F2} {roomInfo}");
+            LogLine($"Scene={scene} Loc={PlayerFarming.Location} TransitionPlaying={MMTransition.IsPlaying} TimeScale={Time.timeScale:F2} {roomInfo} Pickups={PickUp.PickUps?.Count ?? 0} Podiums={Interaction_WeaponSelectionPodium.Podiums?.Count ?? 0}");
             LogLine($"Lamb: {lambInfo}");
             LogLine($"Goat: {goatInfo}");
             LogLine($"Cam : {camInfo}");
@@ -242,6 +242,17 @@ namespace COTLOnlineCoop.Testing
 
             DumpDiagnostics("2_DUNGEON1_ENTRANCE");
             TakeShot("dungeon1_entrance");
+
+            // Test v2.6.0 chest/loot spawn sync (SetInitialSpeedAndDiraction + LateUpdate FlushSpawns!)
+            for (int c = 0; c < 3; c++)
+            {
+                PickUp coin = InventoryItem.Spawn(InventoryItem.ITEM_TYPE.BLACK_GOLD, 1, new Vector3(-2f + c * 1.2f, 1.5f, 0f), 0f);
+                if (coin != null)
+                {
+                    coin.SetInitialSpeedAndDiraction(3.5f, 240f + c * 30f);
+                }
+            }
+            yield return new WaitForSecondsRealtime(0.5f);
 
             // Move in Dungeon1 entrance for 2s
             BotSyntheticAxis = new Vector2(0f, 1f);

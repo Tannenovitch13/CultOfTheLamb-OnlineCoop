@@ -44,6 +44,9 @@ namespace COTLOnlineCoop.Protocol
         ConversationEvent = 53,
         TrinketSync = 54,
         UpgradeUnlock = 55,
+        StructureInventory = 56,
+        PodiumSync = 57,
+        ChestSync = 58,
 
         ChatMessage = 60
     }

@@ -4,8 +4,10 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using COTLOnlineCoop.Protocol;
 using Data.Serialization;
+using HarmonyLib;
 using Map;
 using MessagePack;
+using MMBiomeGeneration;
 using MMTools;
 using Spine.Unity;
 using UnityEngine;
@@ -13,16 +15,38 @@ using UnityEngine;
 namespace COTLOnlineCoop.Sync
 {
     /// <summary>
-    /// Comprehensive authoritative synchronization engine for all Cult of the Lamb world elements:
-    /// enemies & bosses (position, velocity, HP, Spine animations), projectiles, attacks/curses/relics,
-    /// damage & destructibles (trees/rocks/pots/bushes), pickups/loot, followers, structures,
-    /// world interactions, conversations, and crusade map nodes.
+    /// Comprehensive authoritative synchronization engine (v2.6.0 — Opus audited):
+    /// - Room-tagged enemy sync (Health-keyed smoothing, strict TypeHash, no false kills)
+    /// - Enemy/boss projectiles (deduplicated async spawns, no double player shots)
+    /// - Deferred LateUpdate pickup sync (ghost recycle on Client so chests NEVER NRE, full velocity + FoundItemPickUp sync!)
+    /// - Dungeon reward chests (Interaction_Chest / Interaction_ChestBossRoom visual reveal & open sync)
+    /// - Weapon / Curse / Relic podium sync (exact Type, WeaponLevel, Relic, icon without re-rolling)
+    /// - Base structure inventory sync (Resource Collection Chests, Silos, Refineries, Offering Chests at 2 Hz)
+    /// - Single-authority shared interactions (Goat requests -> Host executes once -> Client replays)
+    /// - Reliable room-packet queue so loot/chests arriving mid-ChangeRoomRoutine are never lost!
     /// </summary>
     public sealed class FullWorldSync
     {
         private sealed class NetIdBox
         {
             public int Id;
+        }
+
+        private sealed class PendingPickup
+        {
+            public InventoryItem.ITEM_TYPE Type;
+            public float Speed;
+            public float Dir;
+            public bool HasDir;
+        }
+
+        private sealed class QueuedRoomPacket
+        {
+            public PacketType Type;
+            public int Seed;
+            public int RoomX;
+            public int RoomY;
+            public byte[] Body;
         }
 
         private readonly MultiplayerManager _mgr;
@@ -45,33 +69,53 @@ namespace COTLOnlineCoop.Sync
         public int SyncedPickupsCount { get; private set; }
         public int SyncedFollowersCount { get; private set; }
 
-        // Host-side ID assignment tables
+        // Host-side ID assignment & deferred spawn queues (Opus P0-1/P0-2/P0-3)
         private int _nextProjectileId = 1;
         private int _nextPickupId = 1;
         private readonly ConditionalWeakTable<Projectile, NetIdBox> _hostProjIds = new ConditionalWeakTable<Projectile, NetIdBox>();
         private readonly ConditionalWeakTable<PickUp, NetIdBox> _hostPickupIds = new ConditionalWeakTable<PickUp, NetIdBox>();
+        private readonly Dictionary<PickUp, PendingPickup> _pendingHostPickups = new Dictionary<PickUp, PendingPickup>();
+        private readonly HashSet<PickUp> _clientGhostPickups = new HashSet<PickUp>();
+        private readonly Dictionary<int, float> _deathSent = new Dictionary<int, float>();
+        private readonly Dictionary<int, float> _interactionThrottle = new Dictionary<int, float>();
+        private readonly Dictionary<int, int> _structureInvHashes = new Dictionary<int, int>();
 
-        // Client-side tracked remote objects
+        // Client-side tracked remote objects (Opus P1-1: Health-keyed smoothing & anim cache!)
         private readonly Dictionary<int, Projectile> _clientProjectiles = new Dictionary<int, Projectile>();
+        private readonly HashSet<int> _pendingProjIds = new HashSet<int>();
         private readonly Dictionary<int, PickUp> _clientPickups = new Dictionary<int, PickUp>();
-        private readonly Dictionary<int, string> _lastEnemyAnim = new Dictionary<int, string>();
-        private readonly Dictionary<int, Vector3> _enemyTargetPos = new Dictionary<int, Vector3>();
+        private readonly HashSet<int> _collectedEarlyPickups = new HashSet<int>();
+        private readonly Dictionary<Health, string> _lastEnemyAnim = new Dictionary<Health, string>();
+        private readonly Dictionary<Health, Vector3> _enemyTargetPos = new Dictionary<Health, Vector3>();
+        private readonly List<Health> _deadEnemyKeysScratch = new List<Health>();
         private readonly Dictionary<int, string> _lastFollowerAnim = new Dictionary<int, string>();
         private readonly HashSet<int> _seenProjIdsScratch = new HashSet<int>();
         private readonly List<int> _toRemoveProjScratch = new List<int>();
+        private readonly List<QueuedRoomPacket> _queuedRoomPackets = new List<QueuedRoomPacket>();
 
-        // Cached component lookups to avoid per-frame GetComponentInChildren overhead
+        // Cached component lookups
         private readonly ConditionalWeakTable<Health, SkeletonAnimation> _enemySpineCache = new ConditionalWeakTable<Health, SkeletonAnimation>();
         private readonly ConditionalWeakTable<Health, UnitObject> _enemyUnitCache = new ConditionalWeakTable<Health, UnitObject>();
         private readonly ConditionalWeakTable<Health, StateMachine> _enemyStateCache = new ConditionalWeakTable<Health, StateMachine>();
 
+        private static readonly AccessTools.FieldRef<Interaction_WeaponSelectionPodium, int> PodiumWeaponLevelRef =
+            AccessTools.FieldRefAccess<Interaction_WeaponSelectionPodium, int>("WeaponLevel");
+        private static readonly AccessTools.FieldRef<Interaction_WeaponSelectionPodium, Material> PodiumWeaponMatRef =
+            AccessTools.FieldRefAccess<Interaction_WeaponSelectionPodium, Material>("WeaponMaterial");
+        private static readonly AccessTools.FieldRef<Interaction_WeaponSelectionPodium, Material> PodiumCurseMatRef =
+            AccessTools.FieldRefAccess<Interaction_WeaponSelectionPodium, Material>("CurseMaterial");
+
         private float _enemyTickTimer;
         private float _projectileTickTimer;
         private float _followerTickTimer;
+        private float _podiumTickTimer;
+        private float _structureInvTimer;
 
         private const float EnemyTickInterval = 1f / 20f;      // 20 Hz
         private const float ProjectileTickInterval = 1f / 20f; // 20 Hz
         private const float FollowerTickInterval = 1f / 10f;   // 10 Hz
+        private const float PodiumTickInterval = 1.0f;         // 1 Hz
+        private const float StructureInvInterval = 0.5f;       // 2 Hz
 
         private bool _structureEventsWired;
 
@@ -100,32 +144,148 @@ namespace COTLOnlineCoop.Sync
             StructureManager.OnStructureUpgraded = (StructureManager.StructureChanged)Delegate.Remove(StructureManager.OnStructureUpgraded, new StructureManager.StructureChanged(OnStructureUpgraded));
         }
 
-        public void ResetSceneCaches()
+        public void ResetSceneCaches(bool clearQueuedPackets = true)
         {
             _clientProjectiles.Clear();
+            _pendingProjIds.Clear();
             _clientPickups.Clear();
+            _pendingHostPickups.Clear();
+            _clientGhostPickups.Clear();
             _lastEnemyAnim.Clear();
             _enemyTargetPos.Clear();
             _lastFollowerAnim.Clear();
+            _deathSent.Clear();
+            _interactionThrottle.Clear();
+            _structureInvHashes.Clear();
+            if (clearQueuedPackets)
+            {
+                _queuedRoomPackets.Clear();
+                _collectedEarlyPickups.Clear();
+            }
             SyncedEnemiesCount = 0;
             SyncedProjectilesCount = 0;
             SyncedPickupsCount = 0;
             SyncedFollowersCount = 0;
         }
 
+        #region Room Tagging & Reliable Room Queue (Opus B #7)
+
+        private static void WriteCurrentRoomTag(BinaryWriter w)
+        {
+            var bg = BiomeGenerator.Instance;
+            if (bg != null && bg.CurrentRoom != null)
+            {
+                w.Write(bg.Seed);
+                w.Write(bg.CurrentX);
+                w.Write(bg.CurrentY);
+            }
+            else
+            {
+                w.Write(0);
+                w.Write(0);
+                w.Write(0);
+            }
+        }
+
+        private bool ReadRoomTagMatches(BinaryReader r, out int seed, out int x, out int y)
+        {
+            seed = r.ReadInt32();
+            x = r.ReadInt32();
+            y = r.ReadInt32();
+            var bg = BiomeGenerator.Instance;
+            if (bg == null || bg.CurrentRoom == null)
+            {
+                return seed == 0;
+            }
+            return !_mgr.RoomChanging && bg.Seed == seed && bg.CurrentX == x && bg.CurrentY == y;
+        }
+
+        private void QueueReliableRoomPacket(PacketType type, int seed, int x, int y, BinaryReader r)
+        {
+            if (seed == 0) return; // Don't queue non-dungeon packets
+            if (_queuedRoomPackets.Count >= 96) _queuedRoomPackets.RemoveAt(0);
+            int remaining = (int)(r.BaseStream.Length - r.BaseStream.Position);
+            if (remaining < 0) return;
+            byte[] body = r.ReadBytes(remaining);
+            _queuedRoomPackets.Add(new QueuedRoomPacket
+            {
+                Type = type,
+                Seed = seed,
+                RoomX = x,
+                RoomY = y,
+                Body = body
+            });
+        }
+
+        public void DrainQueuedRoomPackets()
+        {
+            if (_queuedRoomPackets.Count == 0) return;
+            var bg = BiomeGenerator.Instance;
+            if (bg == null || bg.CurrentRoom == null || _mgr.RoomChanging) return;
+
+            int curSeed = bg.Seed;
+            int curX = bg.CurrentX;
+            int curY = bg.CurrentY;
+
+            var snapshot = new List<QueuedRoomPacket>(_queuedRoomPackets);
+            _queuedRoomPackets.Clear();
+
+            for (int i = 0; i < snapshot.Count; i++)
+            {
+                var q = snapshot[i];
+                if (q.Seed != curSeed) continue; // Old dungeon
+                if (q.RoomX != curX || q.RoomY != curY)
+                {
+                    // Still waiting for a later room in the same dungeon
+                    _queuedRoomPackets.Add(q);
+                    continue;
+                }
+
+                try
+                {
+                    using var ms = new MemoryStream(q.Body);
+                    using var r = new BinaryReader(ms);
+                    switch (q.Type)
+                    {
+                        case PacketType.PickupSpawn:
+                            ApplyPickupSpawnBody(r);
+                            break;
+                        case PacketType.ChestSync:
+                            ApplyChestStateBody(r);
+                            break;
+                        case PacketType.PodiumSync:
+                            ApplyPodiumSyncBody(r);
+                            break;
+                        case PacketType.DamageEvent:
+                            ApplyDamageEventBody(r);
+                            break;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log.LogWarning($"[FullWorldSync] DrainQueuedRoomPackets({q.Type}) error: {ex.Message}");
+                }
+            }
+        }
+
+        #endregion
+
         public void TickClientSmooth(float dt)
         {
-            if (!_mgr.SyncEnemies || _enemyTargetPos.Count == 0 || Health.team2 == null)
+            if (!_mgr.SyncEnemies || _enemyTargetPos.Count == 0)
                 return;
 
-            List<Health> enemies = Health.team2;
             float t = Mathf.Clamp01(dt * 18f);
+            _deadEnemyKeysScratch.Clear();
+
             foreach (var kv in _enemyTargetPos)
             {
-                int idx = kv.Key;
-                if (idx < 0 || idx >= enemies.Count) continue;
-                Health h = enemies[idx];
-                if (h == null || h.gameObject == null || !h.gameObject.activeInHierarchy || h.HP <= 0f) continue;
+                Health h = kv.Key;
+                if (h == null || h.gameObject == null || !h.gameObject.activeInHierarchy || h.HP <= 0f)
+                {
+                    _deadEnemyKeysScratch.Add(h);
+                    continue;
+                }
 
                 Vector3 target = kv.Value;
                 float dist = Vector3.Distance(h.transform.position, target);
@@ -133,6 +293,13 @@ namespace COTLOnlineCoop.Sync
                     h.transform.position = target;
                 else if (dist > 0.04f)
                     h.transform.position = Vector3.Lerp(h.transform.position, target, t);
+            }
+
+            for (int i = 0; i < _deadEnemyKeysScratch.Count; i++)
+            {
+                Health dead = _deadEnemyKeysScratch[i];
+                _enemyTargetPos.Remove(dead);
+                _lastEnemyAnim.Remove(dead);
             }
         }
 
@@ -167,9 +334,30 @@ namespace COTLOnlineCoop.Sync
                     SendFollowersTick();
                 }
             }
+
+            // Opus P0-4: Periodically sync active weapon/curse/relic podiums so Client never shows different rolls
+            if (LocationManager.LocationIsDungeon(PlayerFarming.Location))
+            {
+                _podiumTickTimer += dt;
+                if (_podiumTickTimer >= PodiumTickInterval)
+                {
+                    _podiumTickTimer = 0f;
+                    SendPodiumsSync();
+                }
+            }
+            else
+            {
+                // Opus P0-5: Periodically sync Base structure inventories (Resource Collection Chests, Silos, Refineries, Offering Chests!)
+                _structureInvTimer += dt;
+                if (_structureInvTimer >= StructureInvInterval)
+                {
+                    _structureInvTimer = 0f;
+                    TickHostStructureInventories();
+                }
+            }
         }
 
-        #region 1. Enemies & Bosses (Full Transform, Velocity, HP, Spine Animation Sync)
+        #region 1. Enemies & Bosses (Opus P0-8 & P1-1 Fixed)
 
         private void SendEnemiesFullTick()
         {
@@ -180,20 +368,32 @@ namespace COTLOnlineCoop.Sync
                 return;
             }
 
-            int count = Math.Min(enemies.Count, 64);
-            SyncedEnemiesCount = count;
+            // Filter to live active enemies first so we never send TypeHash=0 / (0,0) ghost entries!
+            int validCount = 0;
+            for (int i = 0; i < enemies.Count && validCount < 64; i++)
+            {
+                Health h = enemies[i];
+                if (h != null && h.gameObject != null && h.gameObject.activeInHierarchy && h.HP > 0f)
+                    validCount++;
+            }
+
+            SyncedEnemiesCount = validCount;
+            if (validCount == 0) return;
 
             byte[] packet = PacketCodec.Build(PacketType.EnemiesStateTick, w =>
             {
-                w.Write(count);
-                for (int i = 0; i < count; i++)
+                WriteCurrentRoomTag(w);
+                w.Write(validCount);
+                int written = 0;
+                for (int i = 0; i < enemies.Count && written < validCount; i++)
                 {
                     Health h = enemies[i];
-                    bool valid = h != null && h.gameObject != null && h.gameObject.activeInHierarchy;
+                    if (h == null || h.gameObject == null || !h.gameObject.activeInHierarchy || h.HP <= 0f)
+                        continue;
 
-                    UnitObject unit = valid ? GetCachedUnit(h) : null;
-                    StateMachine sm = valid ? GetCachedState(h) : null;
-                    SkeletonAnimation spine = valid ? GetCachedSpine(h) : null;
+                    UnitObject unit = GetCachedUnit(h);
+                    StateMachine sm = GetCachedState(h);
+                    SkeletonAnimation spine = GetCachedSpine(h);
 
                     string animName = "";
                     bool animLoop = true;
@@ -215,28 +415,29 @@ namespace COTLOnlineCoop.Sync
                         }
                     }
 
-                    Vector3 pos = valid ? h.transform.position : Vector3.zero;
+                    Vector3 pos = h.transform.position;
                     var data = new EnemySyncData
                     {
                         Index = i,
-                        TypeHash = valid ? h.gameObject.name.GetHashCode() : 0,
+                        TypeHash = h.gameObject.name.GetHashCode(),
                         PosX = pos.x,
                         PosY = pos.y,
                         PosZ = pos.z,
                         Vx = unit != null ? unit.vx : 0f,
                         Vy = unit != null ? unit.vy : 0f,
-                        HP = valid ? h.HP : 0f,
-                        TotalHP = valid ? h.totalHP : 0f,
+                        HP = h.HP,
+                        TotalHP = h.totalHP,
                         FacingAngle = sm != null ? sm.facingAngle : 0f,
                         State = sm != null ? (int)sm.CURRENT_STATE : 0,
-                        Alive = valid && h.HP > 0f,
-                        Invincible = valid && h.invincible,
+                        Alive = true,
+                        Invincible = h.invincible,
                         AnimName = animName,
                         AnimLoop = animLoop,
                         AnimTimeScale = animTimeScale,
                         SkeletonScaleX = scaleX
                     };
                     data.Write(w);
+                    written++;
                 }
             });
 
@@ -245,6 +446,9 @@ namespace COTLOnlineCoop.Sync
 
         public void HandleEnemiesFullTick(BinaryReader r)
         {
+            if (!ReadRoomTagMatches(r, out _, out _, out _))
+                return; // Drop stale unreliable ticks from previous room!
+
             int count = r.ReadInt32();
             SyncedEnemiesCount = count;
             List<Health> localEnemies = Health.team2;
@@ -252,40 +456,32 @@ namespace COTLOnlineCoop.Sync
             for (int i = 0; i < count; i++)
             {
                 EnemySyncData e = EnemySyncData.Read(r);
-                if (localEnemies == null || localEnemies.Count == 0)
+                // Opus P0-8: Ignore invalid/dead entries in unreliable tick (reliable DamageEvent owns kills!)
+                if (e.TypeHash == 0 || !e.Alive || localEnemies == null || localEnemies.Count == 0)
                     continue;
 
                 Health h = null;
                 if (e.Index >= 0 && e.Index < localEnemies.Count)
                 {
                     Health candidate = localEnemies[e.Index];
-                    if (candidate != null && candidate.gameObject != null && candidate.gameObject.name.GetHashCode() == e.TypeHash)
+                    if (candidate != null && candidate.gameObject != null && candidate.gameObject.activeInHierarchy &&
+                        candidate.HP > 0f && candidate.gameObject.name.GetHashCode() == e.TypeHash)
                     {
                         h = candidate;
                     }
                 }
 
-                // Fallback if Health.team2.Shuffle() reordered indices mid-combat: match nearest enemy with same TypeHash
                 if (h == null)
                 {
                     h = FindClosestHealth(localEnemies, new Vector2(e.PosX, e.PosY), e.TypeHash, maxDist: 6.0f);
                 }
 
-                if (h == null || h.gameObject == null)
+                if (h == null || h.gameObject == null || h.HP <= 0f)
                     continue;
 
-                if (!e.Alive)
-                {
-                    if (h.HP > 0f && h.gameObject.activeInHierarchy)
-                    {
-                        ForceKillOnClient(h, h.transform.position);
-                    }
-                    continue;
-                }
-
-                // Store authoritative target for smooth 60+ FPS per-frame interpolation
+                // Opus P1-1: Key smoothing & anim cache by Health reference (never index!)
                 Vector3 hostPos = new Vector3(e.PosX, e.PosY, e.PosZ);
-                _enemyTargetPos[e.Index] = hostPos;
+                _enemyTargetPos[h] = hostPos;
                 float dist = Vector3.Distance(h.transform.position, hostPos);
                 if (dist > 3.5f)
                 {
@@ -299,14 +495,12 @@ namespace COTLOnlineCoop.Sync
                     unit.vy = e.Vy;
                 }
 
-                // HP & invincibility
                 if (!Mathf.Approximately(h.totalHP, e.TotalHP) && e.TotalHP > 0f)
                     h.totalHP = e.TotalHP;
-                if (Mathf.Abs(h.HP - e.HP) > 0.05f)
+                if (Mathf.Abs(h.HP - e.HP) > 0.05f && e.HP > 0f)
                     h.HP = e.HP;
                 h.invincible = e.Invincible;
 
-                // Facing & StateMachine
                 StateMachine sm = GetCachedState(h);
                 if (sm != null)
                 {
@@ -314,7 +508,6 @@ namespace COTLOnlineCoop.Sync
                     sm.LookAngle = e.FacingAngle;
                 }
 
-                // Spine animation + facing flip (makes enemy attack telegraphs, boss moves & windups match 1:1!)
                 if (!string.IsNullOrEmpty(e.AnimName))
                 {
                     SkeletonAnimation spine = GetCachedSpine(h);
@@ -325,7 +518,7 @@ namespace COTLOnlineCoop.Sync
                             spine.skeleton.ScaleX = e.SkeletonScaleX;
                         }
 
-                        _lastEnemyAnim.TryGetValue(e.Index, out string prevAnim);
+                        _lastEnemyAnim.TryGetValue(h, out string prevAnim);
                         var currentTrack = spine.AnimationState.GetCurrent(0);
                         string currentAnimName = currentTrack?.Animation?.Name ?? "";
 
@@ -335,7 +528,7 @@ namespace COTLOnlineCoop.Sync
                             {
                                 var track = spine.AnimationState.SetAnimation(0, e.AnimName, e.AnimLoop);
                                 if (track != null) track.TimeScale = e.AnimTimeScale;
-                                _lastEnemyAnim[e.Index] = e.AnimName;
+                                _lastEnemyAnim[h] = e.AnimName;
                             }
                         }
                     }
@@ -375,7 +568,7 @@ namespace COTLOnlineCoop.Sync
 
         #endregion
 
-        #region 2. Authoritative Combat Actions (Attacks, Curses/Spells, Relics)
+        #region 2. Authoritative Combat Actions (Opus P0-7 Fixed)
 
         public void BroadcastCombatAction(PlayerFarming pf, CombatActionKind kind, int equipmentId, float aimAngle)
         {
@@ -400,16 +593,15 @@ namespace COTLOnlineCoop.Sync
         public void HandleCombatAction(BinaryReader r)
         {
             CombatActionPacket pkt = CombatActionPacket.Read(r);
+            // Opus P0-7: Client already executes Goat's melee, spells, and relics locally!
+            if (pkt.PlayerIndex == 1)
+                return;
+
             if (PlayerFarming.players == null || pkt.PlayerIndex >= PlayerFarming.players.Count)
                 return;
 
             PlayerFarming pf = PlayerFarming.players[pkt.PlayerIndex];
             if (pf == null || !pf.gameObject.activeInHierarchy)
-                return;
-
-            // For Goat (local client player = 1), inputs already played locally; only force-sync Lamb (0)
-            // OR sync spells/relics when Client didn't trigger them locally
-            if (pkt.PlayerIndex == 1 && pkt.Kind == CombatActionKind.MeleeAttack)
                 return;
 
             IsApplyingRemoteCombatAction = true;
@@ -466,7 +658,7 @@ namespace COTLOnlineCoop.Sync
 
         #endregion
 
-        #region 3. Authoritative Damage & Destructibles (Enemies, Players, Trees, Rocks, Pots, Bushes)
+        #region 3. Authoritative Damage & Destructibles (Opus P0-8 Fixed)
 
         public void BroadcastDamageEvent(
             Health target,
@@ -480,6 +672,17 @@ namespace COTLOnlineCoop.Sync
         {
             if (target == null || !_mgr.IsConnectedSession || _mgr.Role != NetRole.Host)
                 return;
+
+            bool isKill = killed || target.HP <= 0f;
+            if (isKill)
+            {
+                // Opus P0-8: Deduplicate deaths (DealDamage + Kill firing together) so Client never kills a neighbour!
+                int instId = target.GetInstanceID();
+                float now = Time.unscaledTime;
+                if (_deathSent.TryGetValue(instId, out float prevTime) && now - prevTime < 1.0f)
+                    return;
+                _deathSent[instId] = now;
+            }
 
             int teamIdx = -1;
             if (target.team == Health.Team.Team2 && Health.team2 != null)
@@ -515,14 +718,28 @@ namespace COTLOnlineCoop.Sync
                 BreakBlocking = breakBlocking,
                 AttackerPlayerIdx = attackerPlayerIdx,
                 ResultingHP = target.HP,
-                Killed = killed || target.HP <= 0f
+                Killed = isKill
             };
 
-            byte[] bytes = PacketCodec.Build(PacketType.DamageEvent, w => pkt.Write(w));
+            byte[] bytes = PacketCodec.Build(PacketType.DamageEvent, w =>
+            {
+                WriteCurrentRoomTag(w);
+                pkt.Write(w);
+            });
             _mgr.ActiveTransport.Send(bytes, reliable: true);
         }
 
         public void HandleDamageEvent(BinaryReader r)
+        {
+            if (!ReadRoomTagMatches(r, out int seed, out int x, out int y))
+            {
+                QueueReliableRoomPacket(PacketType.DamageEvent, seed, x, y, r);
+                return;
+            }
+            ApplyDamageEventBody(r);
+        }
+
+        private void ApplyDamageEventBody(BinaryReader r)
         {
             DamageEventPacket pkt = DamageEventPacket.Read(r);
             Health target = ResolveHealthTarget(pkt);
@@ -556,7 +773,6 @@ namespace COTLOnlineCoop.Sync
                 }
                 else
                 {
-                    // Replay hit flash, sound, knockback & exact damage
                     target.DealDamage(
                         pkt.Damage,
                         attackerObj,
@@ -595,10 +811,11 @@ namespace COTLOnlineCoop.Sync
                 if (pkt.TeamIndex >= 0 && pkt.TeamIndex < Health.team2.Count)
                 {
                     Health byIdx = Health.team2[pkt.TeamIndex];
-                    if (byIdx != null && byIdx.gameObject != null && byIdx.gameObject.name.GetHashCode() == pkt.NameHash)
+                    if (byIdx != null && byIdx.gameObject != null && byIdx.HP > 0f &&
+                        byIdx.gameObject.name.GetHashCode() == pkt.NameHash)
                         return byIdx;
                 }
-                return FindClosestHealth(Health.team2, hostPos, pkt.NameHash, maxDist: 4.0f);
+                return FindClosestHealth(Health.team2, hostPos, pkt.NameHash, maxDist: 4.5f);
             }
 
             if (team == Health.Team.Neutral && Health.neutralTeam != null)
@@ -618,63 +835,57 @@ namespace COTLOnlineCoop.Sync
             for (int i = 0; i < list.Count; i++)
             {
                 Health h = list[i];
-                if (h == null || h.gameObject == null || !h.gameObject.activeInHierarchy) continue;
+                // Opus P0-8: Strict nameHash + alive check so we NEVER match/kill the wrong enemy type!
+                if (h == null || h.gameObject == null || !h.gameObject.activeInHierarchy || h.HP <= 0f)
+                    continue;
+                if (h.gameObject.name.GetHashCode() != nameHash)
+                    continue;
+
                 Vector3 p = h.transform.position;
                 float dx = p.x - pos.x;
                 float dy = p.y - pos.y;
                 float dSq = dx * dx + dy * dy;
                 if (dSq < bestDistSq)
                 {
-                    // Prefer exact name hash match
-                    if (h.gameObject.name.GetHashCode() == nameHash || best == null)
-                    {
-                        bestDistSq = dSq;
-                        best = h;
-                    }
+                    bestDistSq = dSq;
+                    best = h;
                 }
             }
             return best;
         }
 
-        private void ForceKillOnClient(Health h, Vector3 pos)
-        {
-            IsApplyingRemoteDamage = true;
-            try
-            {
-                h.invincible = false;
-                h.DealDamage(99999f, h.gameObject, pos, BreakBlocking: true, Health.AttackTypes.Melee, dealDamageImmediately: true);
-            }
-            catch { }
-            finally
-            {
-                IsApplyingRemoteDamage = false;
-            }
-        }
-
         #endregion
 
-        #region 4. Projectiles Sync (Bosses, Enemies, Curses)
+        #region 4. Projectiles Sync (Opus P1-5: Skip Player Shots & Deduplicate Async Spawns)
 
         private void SendProjectilesTick()
         {
             List<Projectile> projs = Projectile.Projectiles;
-            if (projs == null || projs.Count == 0)
+            int validCount = 0;
+            if (projs != null)
+            {
+                for (int i = 0; i < projs.Count; i++)
+                {
+                    Projectile p = projs[i];
+                    // Opus P1-5: Player shots run natively on Client (CombatAction / local input); sync enemy/boss shots!
+                    if (p != null && p.gameObject != null && p.gameObject.activeInHierarchy && p.team != Health.Team.PlayerTeam)
+                        validCount++;
+                }
+            }
+
+            if (validCount == 0)
             {
                 if (SyncedProjectilesCount > 0)
                 {
                     SyncedProjectilesCount = 0;
-                    // Send empty tick so Client cleans up any leftover projectiles
-                    byte[] empty = PacketCodec.Build(PacketType.ProjectilesStateTick, w => w.Write(0));
+                    byte[] empty = PacketCodec.Build(PacketType.ProjectilesStateTick, w =>
+                    {
+                        WriteCurrentRoomTag(w);
+                        w.Write(0);
+                    });
                     _mgr.ActiveTransport.Send(empty, reliable: false);
                 }
                 return;
-            }
-
-            int validCount = 0;
-            for (int i = 0; i < projs.Count; i++)
-            {
-                if (projs[i] != null && projs[i].gameObject != null && projs[i].gameObject.activeInHierarchy)
-                    validCount++;
             }
 
             int sendCount = Math.Min(validCount, 96);
@@ -682,12 +893,13 @@ namespace COTLOnlineCoop.Sync
 
             byte[] packet = PacketCodec.Build(PacketType.ProjectilesStateTick, w =>
             {
+                WriteCurrentRoomTag(w);
                 w.Write(sendCount);
                 int written = 0;
                 for (int i = 0; i < projs.Count && written < sendCount; i++)
                 {
                     Projectile p = projs[i];
-                    if (p == null || p.gameObject == null || !p.gameObject.activeInHierarchy)
+                    if (p == null || p.gameObject == null || !p.gameObject.activeInHierarchy || p.team == Health.Team.PlayerTeam)
                         continue;
 
                     if (!_hostProjIds.TryGetValue(p, out NetIdBox box))
@@ -718,6 +930,9 @@ namespace COTLOnlineCoop.Sync
 
         public void HandleProjectilesTick(BinaryReader r)
         {
+            if (!ReadRoomTagMatches(r, out _, out _, out _))
+                return;
+
             int count = r.ReadInt32();
             SyncedProjectilesCount = count;
             _seenProjIdsScratch.Clear();
@@ -741,14 +956,12 @@ namespace COTLOnlineCoop.Sync
                     existing.SpeedMultiplier = data.SpeedMultiplier;
                     existing.turningSpeed = data.TurningSpeed;
                 }
-                else
+                else if (!_pendingProjIds.Contains(data.NetId))
                 {
-                    // Spawn synced projectile on Client!
                     SpawnSyncedProjectileOnClient(data);
                 }
             }
 
-            // Destroy client projectiles that no longer exist on Host
             _toRemoveProjScratch.Clear();
             foreach (var kv in _clientProjectiles)
             {
@@ -766,6 +979,7 @@ namespace COTLOnlineCoop.Sync
                     try { p.DestroyProjectile(forced: true); } catch { }
                 }
                 _clientProjectiles.Remove(id);
+                _pendingProjIds.Remove(id);
             }
         }
 
@@ -773,18 +987,14 @@ namespace COTLOnlineCoop.Sync
         {
             Health owner = null;
             Health.Team team = (Health.Team)data.Team;
-            if (team == Health.Team.PlayerTeam && PlayerFarming.playersCount > 0)
-            {
-                owner = PlayerFarming.players[0]?.health;
-            }
-            else if (Health.team2 != null && Health.team2.Count > 0)
+            if (Health.team2 != null && Health.team2.Count > 0)
             {
                 owner = Health.team2[0];
             }
-
             if (owner == null) return;
 
             int netId = data.NetId;
+            _pendingProjIds.Add(netId);
             Vector3 spawnPos = new Vector3(data.PosX, data.PosY, 0f);
 
             IsApplyingRemoteProjectile = true;
@@ -792,6 +1002,7 @@ namespace COTLOnlineCoop.Sync
             {
                 Action<List<Projectile>> cb = list =>
                 {
+                    _pendingProjIds.Remove(netId);
                     if (list == null || list.Count == 0) return;
                     Projectile p = list[0];
                     if (p == null) return;
@@ -804,17 +1015,11 @@ namespace COTLOnlineCoop.Sync
                     _clientProjectiles[netId] = p;
                 };
 
-                if (team == Health.Team.PlayerTeam)
-                {
-                    Projectile.CreatePlayerProjectiles(1, owner, spawnPos, data.Speed, 0f, data.Angle, explosive: false, callback: cb);
-                }
-                else
-                {
-                    Projectile.CreateProjectiles(1, owner, spawnPos, data.Speed, 0f, data.Angle, explosive: false, callback: cb);
-                }
+                Projectile.CreateProjectiles(1, owner, spawnPos, data.Speed, 0f, data.Angle, explosive: false, callback: cb);
             }
             catch (Exception ex)
             {
+                _pendingProjIds.Remove(netId);
                 Plugin.Log.LogWarning($"[FullWorldSync] SpawnSyncedProjectileOnClient failed: {ex.Message}");
             }
             finally
@@ -825,32 +1030,152 @@ namespace COTLOnlineCoop.Sync
 
         #endregion
 
-        #region 5. Pickups & Loot Sync (Coins, Hearts, Wood, Stone, Bones, Souls, Food)
+        #region 5. Pickups, Chests & Podiums (Opus P0-1/P0-2/P0-3/P0-4 Fixed!)
 
-        public void RegisterHostPickup(PickUp pickup, InventoryItem.ITEM_TYPE type, int quantity, Vector3 pos, float startSpeed)
+        public void QueueClientGhostPickup(PickUp p)
         {
-            if (pickup == null || !_mgr.IsConnectedSession || _mgr.Role != NetRole.Host)
-                return;
+            if (p != null) _clientGhostPickups.Add(p);
+        }
 
-            if (!_hostPickupIds.TryGetValue(pickup, out NetIdBox box))
+        public void QueueHostPickup(PickUp p, InventoryItem.ITEM_TYPE type, float startSpeed)
+        {
+            if (p == null || !_mgr.IsConnectedSession || _mgr.Role != NetRole.Host)
+                return;
+            if (!_pendingHostPickups.ContainsKey(p))
             {
-                box = new NetIdBox { Id = _nextPickupId++ };
-                _hostPickupIds.Add(pickup, box);
+                _pendingHostPickups[p] = new PendingPickup
+                {
+                    Type = type,
+                    Speed = startSpeed,
+                    HasDir = false
+                };
+            }
+        }
+
+        public void SetQueuedPickupVelocity(PickUp p, float speed, float dir)
+        {
+            if (p != null && _pendingHostPickups.TryGetValue(p, out PendingPickup d))
+            {
+                d.Speed = speed;
+                d.Dir = dir;
+                d.HasDir = true;
+            }
+        }
+
+        /// <summary>
+        /// Called from MultiplayerManager.LateUpdate():
+        /// 1. Recycles temporary Client ghost pickups so chest coroutines NEVER NRE while preventing duplicate local drops.
+        /// 2. Broadcasts Host's newly spawned pickups AFTER chests set SetInitialSpeedAndDiraction, MagnetDistance, Quantity,
+        ///    and FoundItemPickUp (DecorationType, clothingType, SkinToForce, Weapon/Curse/Relic)!
+        /// </summary>
+        public void FlushSpawns()
+        {
+            if (_clientGhostPickups.Count > 0)
+            {
+                foreach (PickUp g in _clientGhostPickups)
+                {
+                    if (g != null && g.gameObject != null && g.gameObject.activeInHierarchy)
+                    {
+                        try { ObjectPool.Recycle(g.gameObject); }
+                        catch { try { UnityEngine.Object.Destroy(g.gameObject); } catch { } }
+                    }
+                }
+                _clientGhostPickups.Clear();
+            }
+
+            if (_pendingHostPickups.Count == 0) return;
+
+            if (!_mgr.IsConnectedSession || _mgr.Role != NetRole.Host)
+            {
+                _pendingHostPickups.Clear();
+                return;
+            }
+
+            foreach (var kv in _pendingHostPickups)
+            {
+                PickUp p = kv.Key;
+                PendingPickup d = kv.Value;
+                if (p == null || p.gameObject == null || !p.gameObject.activeInHierarchy)
+                    continue;
+
+                // Opus P0-3: Always assign a fresh ID even when ObjectPool recycles a PickUp instance!
+                _hostPickupIds.Remove(p);
+                var box = new NetIdBox { Id = _nextPickupId++ };
+                _hostPickupIds.Add(p, box);
+
+                Vector3 pos = p.transform.position;
+                int qty = Mathf.Max(1, p.Quantity);
+                float magnetDist = p.MagnetDistance;
+                bool canStopFollow = p.CanStopFollowingPlayer;
+                FoundItemPickUp found = p.GetComponent<FoundItemPickUp>();
+
+                byte[] packet = PacketCodec.Build(PacketType.PickupSpawn, w =>
+                {
+                    WriteCurrentRoomTag(w);
+                    w.Write(box.Id);
+                    w.Write((int)d.Type);
+                    w.Write(qty);
+                    w.Write(pos.x);
+                    w.Write(pos.y);
+                    w.Write(pos.z);
+                    w.Write(d.Speed);
+                    w.Write(d.HasDir);
+                    w.Write(d.Dir);
+                    w.Write(magnetDist);
+                    w.Write(canStopFollow);
+                    WriteFoundItemData(w, found);
+                });
+                _mgr.ActiveTransport.Send(packet, reliable: true);
             }
 
             SyncedPickupsCount = PickUp.PickUps != null ? PickUp.PickUps.Count : 0;
+            _pendingHostPickups.Clear();
+        }
 
-            byte[] packet = PacketCodec.Build(PacketType.PickupSpawn, w =>
+        private static void WriteFoundItemData(BinaryWriter w, FoundItemPickUp f)
+        {
+            if (f == null)
             {
-                w.Write(box.Id);
-                w.Write((int)type);
-                w.Write(quantity);
-                w.Write(pos.x);
-                w.Write(pos.y);
-                w.Write(pos.z);
-                w.Write(startSpeed);
-            });
-            _mgr.ActiveTransport.Send(packet, reliable: true);
+                w.Write(false);
+                return;
+            }
+            w.Write(true);
+            w.Write((int)f.DecorationType);
+            w.Write((int)f.clothingType);
+            w.Write(f.SkinToForce ?? "");
+            w.Write((int)f.TypeOfWeapon);
+            w.Write((int)f.TypeOfCurse);
+            w.Write((int)f.TypeOfRelic);
+            w.Write(f.WeaponLevel);
+            w.Write(f.AutomaticallyInteract);
+        }
+
+        private static void ApplyFoundItemData(BinaryReader r, PickUp p)
+        {
+            bool hasFound = r.ReadBoolean();
+            if (!hasFound) return;
+
+            var decoType = (StructureBrain.TYPES)r.ReadInt32();
+            var clothType = (FollowerClothingType)r.ReadInt32();
+            string skinToForce = r.ReadString();
+            var weaponType = (EquipmentType)r.ReadInt32();
+            var curseType = (EquipmentType)r.ReadInt32();
+            var relicType = (RelicType)r.ReadInt32();
+            int weaponLvl = r.ReadInt32();
+            bool autoInteract = r.ReadBoolean();
+
+            if (p == null) return;
+            FoundItemPickUp f = p.GetComponent<FoundItemPickUp>();
+            if (f == null) return;
+
+            f.DecorationType = decoType;
+            f.clothingType = clothType;
+            if (!string.IsNullOrEmpty(skinToForce)) f.SkinToForce = skinToForce;
+            f.TypeOfWeapon = weaponType;
+            f.TypeOfCurse = curseType;
+            f.TypeOfRelic = relicType;
+            f.WeaponLevel = weaponLvl;
+            f.AutomaticallyInteract = autoInteract;
         }
 
         public void BroadcastHostPickupCollected(PickUp pickup)
@@ -860,6 +1185,7 @@ namespace COTLOnlineCoop.Sync
 
             if (_hostPickupIds.TryGetValue(pickup, out NetIdBox box))
             {
+                _hostPickupIds.Remove(pickup);
                 byte[] packet = PacketCodec.Build(PacketType.PickupCollect, w => w.Write(box.Id));
                 _mgr.ActiveTransport.Send(packet, reliable: true);
             }
@@ -867,24 +1193,69 @@ namespace COTLOnlineCoop.Sync
 
         public void HandlePickupSpawn(BinaryReader r)
         {
+            if (!ReadRoomTagMatches(r, out int seed, out int x, out int y))
+            {
+                // Queue reliable chest/loot spawn until Client finishes entering this room!
+                QueueReliableRoomPacket(PacketType.PickupSpawn, seed, x, y, r);
+                return;
+            }
+            ApplyPickupSpawnBody(r);
+        }
+
+        private void ApplyPickupSpawnBody(BinaryReader r)
+        {
             int netId = r.ReadInt32();
             InventoryItem.ITEM_TYPE type = (InventoryItem.ITEM_TYPE)r.ReadInt32();
             int qty = r.ReadInt32();
             Vector3 pos = new Vector3(r.ReadSingle(), r.ReadSingle(), r.ReadSingle());
-            float startSpeed = r.ReadSingle();
+            float speed = r.ReadSingle();
+            bool hasDir = r.ReadBoolean();
+            float dir = r.ReadSingle();
+            float magnetDist = r.ReadSingle();
+            bool canStopFollow = r.ReadBoolean();
 
-            if (_clientPickups.ContainsKey(netId))
+            // Read found-item tail into memory so callback can safely apply it even if async!
+            int tailLen = (int)(r.BaseStream.Length - r.BaseStream.Position);
+            byte[] foundBytes = tailLen > 0 ? r.ReadBytes(tailLen) : Array.Empty<byte>();
+
+            if (_clientPickups.TryGetValue(netId, out PickUp existing) && existing != null && existing.gameObject.activeInHierarchy)
                 return;
 
             IsApplyingRemotePickup = true;
             try
             {
-                PickUp p = InventoryItem.Spawn(type, qty, pos, startSpeed);
-                if (p != null)
+                Action<PickUp> onSpawned = p =>
                 {
+                    if (p == null) return;
+                    // Opus diff review #1: If Host already collected this loot while Client was changing rooms, recycle immediately!
+                    if (_collectedEarlyPickups.Remove(netId))
+                    {
+                        try { ObjectPool.Recycle(p.gameObject); } catch { }
+                        return;
+                    }
+                    p.Quantity = qty;
+                    p.MagnetDistance = magnetDist;
+                    p.CanStopFollowingPlayer = canStopFollow;
+                    if (hasDir)
+                    {
+                        p.SetInitialSpeedAndDiraction(speed, dir);
+                    }
+                    if (foundBytes.Length > 0)
+                    {
+                        try
+                        {
+                            using var fms = new MemoryStream(foundBytes);
+                            using var fr = new BinaryReader(fms);
+                            ApplyFoundItemData(fr, p);
+                        }
+                        catch { }
+                    }
                     _clientPickups[netId] = p;
                     SyncedPickupsCount = _clientPickups.Count;
-                }
+                };
+
+                // Spawn 1 physical PickUp with p.Quantity = qty (matches Host 1:1!)
+                InventoryItem.Spawn(type, 1, pos, speed, onSpawned);
             }
             catch (Exception ex)
             {
@@ -899,7 +1270,12 @@ namespace COTLOnlineCoop.Sync
         public void HandlePickupCollect(BinaryReader r)
         {
             int netId = r.ReadInt32();
-            if (_clientPickups.TryGetValue(netId, out PickUp p))
+            if (!_clientPickups.TryGetValue(netId, out PickUp p))
+            {
+                // Opus diff review #1: Remember early collect so queued/async PickupSpawn won't leave stale loot!
+                _collectedEarlyPickups.Add(netId);
+                return;
+            }
             {
                 _clientPickups.Remove(netId);
                 SyncedPickupsCount = _clientPickups.Count;
@@ -912,7 +1288,7 @@ namespace COTLOnlineCoop.Sync
                     }
                     catch
                     {
-                        try { UnityEngine.Object.Destroy(p.gameObject); } catch { }
+                        try { ObjectPool.Recycle(p.gameObject); } catch { }
                     }
                     finally
                     {
@@ -922,9 +1298,357 @@ namespace COTLOnlineCoop.Sync
             }
         }
 
+        /// <summary>
+        /// Broadcasts dungeon chest reveal/open visuals so Client ALWAYS sees the chest appear and open!
+        /// </summary>
+        public void BroadcastChestState(Interaction_Chest chest, bool opened)
+        {
+            if (chest == null || !_mgr.IsConnectedSession || _mgr.Role != NetRole.Host)
+                return;
+
+            Vector3 pos = chest.transform.position;
+            byte[] packet = PacketCodec.Build(PacketType.ChestSync, w =>
+            {
+                WriteCurrentRoomTag(w);
+                w.Write(false); // isBossRoomChest
+                w.Write(pos.x);
+                w.Write(pos.y);
+                w.Write((int)chest.TypeOfChest);
+                w.Write(opened);
+            });
+            _mgr.ActiveTransport.Send(packet, reliable: true);
+        }
+
+        public void BroadcastBossRoomChestState(Interaction_ChestBossRoom chest)
+        {
+            if (chest == null || !_mgr.IsConnectedSession || _mgr.Role != NetRole.Host)
+                return;
+
+            Vector3 pos = chest.transform.position;
+            byte[] packet = PacketCodec.Build(PacketType.ChestSync, w =>
+            {
+                WriteCurrentRoomTag(w);
+                w.Write(true); // isBossRoomChest
+                w.Write(pos.x);
+                w.Write(pos.y);
+                w.Write(0);
+                w.Write(true);
+            });
+            _mgr.ActiveTransport.Send(packet, reliable: true);
+        }
+
+        public void HandleChestState(BinaryReader r)
+        {
+            if (!ReadRoomTagMatches(r, out int seed, out int x, out int y))
+            {
+                QueueReliableRoomPacket(PacketType.ChestSync, seed, x, y, r);
+                return;
+            }
+            ApplyChestStateBody(r);
+        }
+
+        private void ApplyChestStateBody(BinaryReader r)
+        {
+            bool isBossRoomChest = r.ReadBoolean();
+            Vector2 pos = new Vector2(r.ReadSingle(), r.ReadSingle());
+            Interaction_Chest.ChestType chestType = (Interaction_Chest.ChestType)r.ReadInt32();
+            bool opened = r.ReadBoolean();
+
+            if (isBossRoomChest)
+            {
+                var bossChests = UnityEngine.Object.FindObjectsOfType<Interaction_ChestBossRoom>();
+                foreach (var bc in bossChests)
+                {
+                    if (bc != null && Vector2.Distance(bc.transform.position, pos) < 3.0f)
+                    {
+                        try { bc.Reveal(); } catch { }
+                        break;
+                    }
+                }
+                return;
+            }
+
+            Interaction_Chest chest = Interaction_Chest.Instance;
+            if (chest == null || Vector2.Distance(chest.transform.position, pos) > 3.5f)
+            {
+                var all = UnityEngine.Object.FindObjectsOfType<Interaction_Chest>();
+                float bestD = 3.5f;
+                chest = null;
+                foreach (var c in all)
+                {
+                    if (c == null) continue;
+                    float d = Vector2.Distance(c.transform.position, pos);
+                    if (d < bestD) { bestD = d; chest = c; }
+                }
+            }
+
+            if (chest == null) return;
+
+            try
+            {
+                chest.TypeOfChest = chestType;
+                if (chest.Spine != null && chest.Spine.skeleton != null)
+                {
+                    string skin = chestType == Interaction_Chest.ChestType.Gold ? "Gold"
+                                : (chestType == Interaction_Chest.ChestType.Silver ? "Silver" : "Wooden");
+                    try { chest.Spine.skeleton.SetSkin(skin); } catch { }
+                }
+
+                // If Client's chest hasn't revealed yet (e.g. DeathCount desync or boss chest), visually reveal & open it
+                // without rolling Client-side random rewards (Host sends exact PickupSpawn packets)!
+                if (chest.MyState == Interaction_Chest.State.Hidden)
+                {
+                    if (chest.Shadow != null) chest.Shadow.SetActive(true);
+                    if (chest.Lighting != null) chest.Lighting.SetActive(true);
+                    if (chest.Spine != null && chest.Spine.AnimationState != null)
+                    {
+                        chest.Spine.AnimationState.SetAnimation(0, "reveal", false);
+                        if (opened)
+                        {
+                            chest.Spine.AnimationState.AddAnimation(0, "open", false, 0f);
+                            chest.Spine.AnimationState.AddAnimation(0, "opened", true, 0f);
+                        }
+                        else
+                        {
+                            chest.Spine.AnimationState.AddAnimation(0, "closed", true, 0f);
+                        }
+                    }
+                    Traverse.Create(chest).Field("givenReward").SetValue(true);
+                    Traverse.Create(chest).Field("_roomCompleted").SetValue(true);
+                    Traverse.Create(chest).Property("MyState").SetValue(opened ? Interaction_Chest.State.Open : Interaction_Chest.State.Closed);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[FullWorldSync] ApplyChestStateBody error: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Opus P0-4: Syncs Weapon/Curse/Relic podiums so Client sees the exact same gear on every podium!
+        /// </summary>
+        public void SendPodiumsSync()
+        {
+            if (!_mgr.IsConnectedSession || _mgr.Role != NetRole.Host)
+                return;
+
+            var podiums = Interaction_WeaponSelectionPodium.Podiums;
+            if (podiums == null || podiums.Count == 0)
+                return;
+
+            int valid = 0;
+            for (int i = 0; i < podiums.Count; i++)
+            {
+                if (podiums[i] != null && podiums[i].gameObject != null && podiums[i].gameObject.activeInHierarchy)
+                    valid++;
+            }
+            if (valid == 0) return;
+
+            byte[] packet = PacketCodec.Build(PacketType.PodiumSync, w =>
+            {
+                WriteCurrentRoomTag(w);
+                w.Write(valid);
+                for (int i = 0; i < podiums.Count; i++)
+                {
+                    var p = podiums[i];
+                    if (p == null || p.gameObject == null || !p.gameObject.activeInHierarchy) continue;
+                    Vector3 pos = p.transform.position;
+                    w.Write(pos.x);
+                    w.Write(pos.y);
+                    w.Write((int)p.Type);
+                    w.Write((int)p.TypeOfWeapon);
+                    w.Write(PodiumWeaponLevelRef(p));
+                    w.Write((int)p.TypeOfRelic);
+                    w.Write(p.WeaponTaken);
+                    w.Write(p.Interactable);
+                }
+            });
+            _mgr.ActiveTransport.Send(packet, reliable: true);
+        }
+
+        public void HandlePodiumSync(BinaryReader r)
+        {
+            if (!ReadRoomTagMatches(r, out int seed, out int x, out int y))
+            {
+                QueueReliableRoomPacket(PacketType.PodiumSync, seed, x, y, r);
+                return;
+            }
+            ApplyPodiumSyncBody(r);
+        }
+
+        private static void ApplyPodiumSyncBody(BinaryReader r)
+        {
+            int count = r.ReadInt32();
+            var podiums = Interaction_WeaponSelectionPodium.Podiums;
+
+            for (int i = 0; i < count; i++)
+            {
+                Vector2 pos = new Vector2(r.ReadSingle(), r.ReadSingle());
+                var type = (Interaction_WeaponSelectionPodium.Types)r.ReadInt32();
+                var weapon = (EquipmentType)r.ReadInt32();
+                int lvl = r.ReadInt32();
+                var relic = (RelicType)r.ReadInt32();
+                bool taken = r.ReadBoolean();
+                bool interactable = r.ReadBoolean();
+
+                if (podiums == null || podiums.Count == 0) continue;
+
+                Interaction_WeaponSelectionPodium best = null;
+                float bestD = 1.6f;
+                for (int k = 0; k < podiums.Count; k++)
+                {
+                    var p = podiums[k];
+                    if (p == null || p.gameObject == null || !p.gameObject.activeInHierarchy) continue;
+                    float d = Vector2.Distance(p.transform.position, pos);
+                    if (d < bestD) { bestD = d; best = p; }
+                }
+
+                if (best == null) continue;
+
+                try
+                {
+                    bool changed = best.Type != type || best.TypeOfWeapon != weapon ||
+                                   best.TypeOfRelic != relic || PodiumWeaponLevelRef(best) != lvl;
+
+                    if (changed)
+                    {
+                        var tr = Traverse.Create(best);
+                        best.Type = type;
+                        tr.Property("TypeOfWeapon").SetValue(weapon);
+                        tr.Property("TypeOfRelic").SetValue(relic);
+                        PodiumWeaponLevelRef(best) = lvl;
+
+                        if (best.IconSpriteRenderer != null)
+                        {
+                            if (type == Interaction_WeaponSelectionPodium.Types.Curse)
+                            {
+                                Material cm = PodiumCurseMatRef(best);
+                                if (cm != null) best.IconSpriteRenderer.material = cm;
+                            }
+                            else
+                            {
+                                Material wm = PodiumWeaponMatRef(best);
+                                if (wm != null) best.IconSpriteRenderer.material = wm;
+                            }
+
+                            Sprite icon = null;
+                            if (relic != RelicType.None)
+                                icon = EquipmentManager.GetRelicData(relic)?.Sprite;
+                            else if (weapon != EquipmentType.None)
+                                icon = EquipmentManager.GetEquipmentData(weapon)?.WorldSprite;
+
+                            if (icon != null) best.IconSpriteRenderer.sprite = icon;
+                        }
+                    }
+
+                    if (taken && !best.WeaponTaken)
+                    {
+                        Traverse.Create(best).Property("WeaponTaken").SetValue(true);
+                        best.Interactable = false;
+                        if (best.IconSpriteRenderer != null) best.IconSpriteRenderer.enabled = false;
+                        if (best.Lighting != null) best.Lighting.SetActive(false);
+                        if (best.podiumOn != null) best.podiumOn.SetActive(false);
+                        if (best.podiumOff != null) best.podiumOff.SetActive(true);
+                        if (best.particleEffect != null) best.particleEffect.Stop();
+                    }
+                    else if (!taken)
+                    {
+                        best.Interactable = interactable;
+                    }
+                }
+                catch { }
+            }
+        }
+
         #endregion
 
-        #region 6. Cult Base: Followers, Faith & Structures
+        #region 6. Cult Base: Followers, Faith, Structures & Base Chest Inventories (Opus P0-5)
+
+        private void TickHostStructureInventories()
+        {
+            var brains = StructureBrain.AllBrains;
+            if (brains == null || brains.Count == 0) return;
+
+            for (int i = 0; i < brains.Count; i++)
+            {
+                StructureBrain b = brains[i];
+                if (b == null || b.Data == null || b.Data.Inventory == null) continue;
+                if (b.Data.Location != PlayerFarming.Location) continue;
+
+                int hash = ComputeInventoryHash(b.Data.Inventory);
+                if (!_structureInvHashes.TryGetValue(b.Data.ID, out int prev) || prev != hash)
+                {
+                    _structureInvHashes[b.Data.ID] = hash;
+                    SendStructureInventory(b);
+                }
+            }
+        }
+
+        private static int ComputeInventoryHash(List<InventoryItem> inv)
+        {
+            unchecked
+            {
+                int h = 17 + inv.Count * 31;
+                for (int i = 0; i < inv.Count; i++)
+                {
+                    h = h * 31 + inv[i].type;
+                    h = h * 31 + inv[i].quantity;
+                }
+                return h;
+            }
+        }
+
+        public void SendStructureInventory(StructureBrain b)
+        {
+            if (b == null || b.Data == null || b.Data.Inventory == null || !_mgr.IsConnectedSession || _mgr.Role != NetRole.Host)
+                return;
+
+            var inv = b.Data.Inventory;
+            byte[] packet = PacketCodec.Build(PacketType.StructureInventory, w =>
+            {
+                w.Write(b.Data.ID);
+                w.Write(inv.Count);
+                for (int i = 0; i < inv.Count; i++)
+                {
+                    w.Write(inv[i].type);
+                    w.Write(inv[i].quantity);
+                }
+            });
+            _mgr.ActiveTransport.Send(packet, reliable: true);
+        }
+
+        public void HandleStructureInventory(BinaryReader r)
+        {
+            int structureId = r.ReadInt32();
+            int count = r.ReadInt32();
+            var items = new List<InventoryItem>(count);
+            for (int i = 0; i < count; i++)
+            {
+                int itemType = r.ReadInt32();
+                int qty = r.ReadInt32();
+                items.Add(new InventoryItem((InventoryItem.ITEM_TYPE)itemType, qty));
+            }
+
+            if (StructureBrain.TryFindBrainByID(structureId, out StructureBrain brain) && brain != null && brain.Data != null)
+            {
+                brain.Data.Inventory.Clear();
+                brain.Data.Inventory.AddRange(items);
+
+                // Refresh any Interaction_CollectResourceChest visuals in Base immediately!
+                var chests = Interaction_CollectResourceChest.Chests;
+                if (chests != null)
+                {
+                    for (int i = 0; i < chests.Count; i++)
+                    {
+                        var ch = chests[i];
+                        if (ch != null && ch.StructureBrain != null && ch.StructureBrain.Data != null && ch.StructureBrain.Data.ID == structureId)
+                        {
+                            try { ch.UpdateChest(); } catch { }
+                        }
+                    }
+                }
+            }
+        }
 
         private void SendFollowersTick()
         {
@@ -1117,20 +1841,13 @@ namespace COTLOnlineCoop.Sync
 
         #endregion
 
-        #region 7. World Interactions, Conversations & Crusade Map
+        #region 7. World Interactions, Conversations & Crusade Map (Opus P0-6 Fixed!)
 
-        /// <summary>
-        /// Returns true for personal/UI-menu interactions (build menu, cooking, follower wheel,
-        /// shops, wardrobe, refinery, missionary, etc.) that should NEVER pop open a menu on
-        /// the other player's screen. Important shared interactions (doors, portals, chests,
-        /// revives, bosses, temple rituals, woodcutting, mining, combat loot) return false.
-        /// </summary>
         public static bool IsPersonalMenuInteraction(Interaction interaction)
         {
             if (interaction == null) return false;
             string name = interaction.GetType().Name;
 
-            // Always allow important shared world/combat/story interactions
             if (name.IndexOf("Door", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 name.IndexOf("Portal", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 name.IndexOf("Teleport", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -1158,7 +1875,6 @@ namespace COTLOnlineCoop.Sync
                 return false;
             }
 
-            // Personal / menu-opening interactions (keep local to the player who triggered them!)
             string[] personalKeywords = new[]
             {
                 "PlacementRegion", "UpgradeBuilding", "Builder", "ChangeTool",
@@ -1181,14 +1897,34 @@ namespace COTLOnlineCoop.Sync
             return false;
         }
 
+        public void RequestSharedInteractionFromClient(Interaction interaction, StateMachine state)
+        {
+            if (interaction == null || !_mgr.IsConnectedSession || _mgr.Role != NetRole.Client)
+                return;
+
+            // Throttle requests per target (0.25s) so holding Interact doesn't spam packets
+            int key = interaction.GetInstanceID();
+            float now = Time.unscaledTime;
+            if (_interactionThrottle.TryGetValue(key, out float prev) && now - prev < 0.25f)
+                return;
+            _interactionThrottle[key] = now;
+
+            BroadcastInteraction(interaction, state);
+        }
+
         public void BroadcastInteraction(Interaction interaction, StateMachine state)
         {
             if (interaction == null || !_mgr.IsConnectedSession || IsApplyingRemoteInteraction)
                 return;
 
-            // Never pop personal menus (build, cook, follower wheel, shops, etc.) on the other player's screen!
             if (IsPersonalMenuInteraction(interaction))
                 return;
+
+            // If Host is about to interact with a Base resource chest, sync its inventory immediately BEFORE!
+            if (_mgr.Role == NetRole.Host && interaction is Interaction_CollectResourceChest resChest && resChest.StructureBrain != null)
+            {
+                SendStructureInventory(resChest.StructureBrain);
+            }
 
             PlayerFarming pf = state != null ? state.GetComponent<PlayerFarming>() : null;
             int playerIdx = pf != null ? (pf.isLamb ? 0 : 1) : 0;
@@ -1237,6 +1973,21 @@ namespace COTLOnlineCoop.Sync
 
             if (best == null) return;
 
+            // Opus P0-6: Host receives Goat's shared interaction request -> validates -> echoes back to Client -> runs ONCE!
+            if (_mgr.Role == NetRole.Host)
+            {
+                if (playerIdx != 1 || IsPersonalMenuInteraction(best) || !best.Interactable)
+                    return;
+
+                if (best is Interaction_CollectResourceChest resChest && resChest.StructureBrain != null)
+                {
+                    SendStructureInventory(resChest.StructureBrain);
+                }
+
+                // Echo back to Client BEFORE setting IsApplyingRemoteInteraction so Client replays it cleanly!
+                BroadcastInteraction(best, pf.state);
+            }
+
             IsApplyingRemoteInteraction = true;
             try
             {
@@ -1272,7 +2023,7 @@ namespace COTLOnlineCoop.Sync
             {
                 if (kind == ConversationEventKind.NextLine)
                 {
-                    HarmonyLib.Traverse.Create(MMConversation.mmConversation).Method("HandleNextClicked").GetValue();
+                    Traverse.Create(MMConversation.mmConversation).Method("HandleNextClicked").GetValue();
                 }
                 else if (kind == ConversationEventKind.Close)
                 {

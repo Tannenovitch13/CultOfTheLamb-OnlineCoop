@@ -10,14 +10,18 @@ using UnityEngine;
 namespace COTLOnlineCoop.Patches
 {
     /// <summary>
-    /// Full-world authoritative synchronization patches:
-    /// - Health.DealDamage & Health.Kill (enemies, bosses, players, destructibles: trees/rocks/pots/grass)
-    /// - PlayerWeapon.DoAttack, PlayerSpells.CastSpell, PlayerRelic.UseRelic (all player attacks & abilities)
-    /// - Projectile.CreateProjectiles / CreatePlayerProjectiles (1:1 synced projectiles)
-    /// - InventoryItem.Spawn & PickUp.PickMeUp (1:1 synced loot & drops)
-    /// - Interactor.Interact (all world interactions: chests, shrines, podiums, crops, followers)
-    /// - MMConversation.HandleNextClicked & Close (dialogue lockstep)
-    /// - MapManager.EnterNode (crusade map lockstep)
+    /// Full-world authoritative synchronization patches (v2.6.0 — Opus audited):
+    /// - Health.DealDamage & Health.Kill (enemies, bosses, players, destructibles)
+    /// - PlayerWeapon.DoAttack, PlayerSpells.CastSpell, PlayerRelic.UseRelic
+    /// - Projectile.CreateProjectiles (enemy/boss shots)
+    /// - InventoryItem.Spawn (ghost-recycle on Client so chest coroutines NEVER NRE + deferred LateUpdate Host broadcast!)
+    /// - PickUp.SetInitialSpeedAndDiraction & PickUp.PickMeUp
+    /// - Interaction_Chest.Reveal / RevealBossReward & Interaction_ChestBossRoom.Reveal
+    /// - Interactor.Interact (single-authority Goat request -> Host execute -> Client replay; personal menus stay local)
+    /// - MMConversation.HandleNextClicked & Close
+    /// - MapManager.EnterNode
+    /// - TrinketManager.AddTrinket (owner-only grant to prevent duplicate/divergent tarot rolls)
+    /// - UpgradeSystem.UnlockAbility
     /// </summary>
     [HarmonyPatch]
     public static class FullSyncPatches
@@ -36,8 +40,6 @@ namespace COTLOnlineCoop.Patches
             if (!IsClient || Sync == null || !Mgr.SyncCombatAndDamage)
                 return true;
 
-            // On Client, Host is authoritative for all damage (enemies, players, destructibles).
-            // Only apply damage when triggered by Host's authoritative DamageEvent packet!
             if (Sync.IsApplyingRemoteDamage)
                 return true;
 
@@ -154,8 +156,10 @@ namespace COTLOnlineCoop.Patches
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(Projectile), nameof(Projectile.CreateProjectiles), new Type[] { typeof(int), typeof(Health), typeof(Vector3), typeof(bool) })]
-        private static bool Prefix_CreateProjectilesShort()
+        private static bool Prefix_CreateProjectilesShort(Health owner)
         {
+            if (owner != null && owner.team == Health.Team.PlayerTeam)
+                return true;
             if (IsClient && Sync != null && Mgr.SyncProjectiles && !Sync.IsApplyingRemoteProjectile)
                 return false;
             return true;
@@ -163,8 +167,10 @@ namespace COTLOnlineCoop.Patches
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(Projectile), nameof(Projectile.CreateProjectiles), new Type[] { typeof(int), typeof(Health), typeof(Vector3), typeof(float), typeof(float), typeof(float), typeof(bool), typeof(Action<List<Projectile>>) })]
-        private static bool Prefix_CreateProjectilesFull()
+        private static bool Prefix_CreateProjectilesFull(Health owner)
         {
+            if (owner != null && owner.team == Health.Team.PlayerTeam)
+                return true;
             if (IsClient && Sync != null && Mgr.SyncProjectiles && !Sync.IsApplyingRemoteProjectile)
                 return false;
             return true;
@@ -172,33 +178,69 @@ namespace COTLOnlineCoop.Patches
 
         #endregion
 
-        #region 4. Authoritative Pickups & Loot Drops (InventoryItem.Spawn & PickUp.PickMeUp)
+        #region 4. Authoritative Pickups, Chests & Loot Drops (Opus P0-1/P0-2/P0-3 Fixes!)
 
+        /// <summary>
+        /// Opus P0-1/P0-2/P0-3 FIX:
+        /// - Never return null on Client (Interaction_Chest calls .SetInitialSpeedAndDiraction() & .GetComponent() directly on the result!).
+        ///   Instead, let Client spawn a temporary pickup and queue it as a ghost recycled cleanly in LateUpdate().
+        /// - On Host, wrap the Action&lt;PickUp&gt; callback so EVERY item in quantity loops (sync & async ObjectPool.Spawn)
+        ///   is queued and broadcast in LateUpdate() AFTER chests configure velocity, MagnetDistance, and FoundItemPickUp fields!
+        /// </summary>
         [HarmonyPrefix]
         [HarmonyPatch(typeof(InventoryItem), nameof(InventoryItem.Spawn), new Type[] { typeof(InventoryItem.ITEM_TYPE), typeof(int), typeof(Vector3), typeof(float), typeof(Action<PickUp>) })]
-        private static bool Prefix_InventoryItemSpawn(ref PickUp __result)
+        private static void Prefix_InventoryItemSpawn(
+            InventoryItem.ITEM_TYPE __0,
+            float __3,
+            ref Action<PickUp> __4,
+            out Action<PickUp> __state)
         {
-            if (IsClient && Sync != null && Mgr.SyncPickups && !Sync.IsApplyingRemotePickup)
+            __state = null;
+            if (Sync == null || !Mgr.SyncPickups) return;
+
+            FullWorldSync sync = Sync;
+            InventoryItem.ITEM_TYPE type = __0;
+            float speed = __3;
+            Action<PickUp> track = null;
+
+            if (IsHost)
             {
-                // Suppress local random loot drops on Client; Host broadcasts every real spawn 1:1
-                __result = null;
-                return false;
+                track = p => sync.QueueHostPickup(p, type, speed);
             }
-            return true;
+            else if (IsClient && !sync.IsApplyingRemotePickup)
+            {
+                track = sync.QueueClientGhostPickup;
+            }
+
+            if (track == null) return;
+
+            Action<PickUp> original = __4;
+            __4 = p =>
+            {
+                // Opus diff review #2: Track BEFORE original callback so velocity set inside original is captured!
+                track(p);
+                original?.Invoke(p);
+            };
+            __state = track;
         }
 
         [HarmonyPostfix]
         [HarmonyPatch(typeof(InventoryItem), nameof(InventoryItem.Spawn), new Type[] { typeof(InventoryItem.ITEM_TYPE), typeof(int), typeof(Vector3), typeof(float), typeof(Action<PickUp>) })]
-        private static void Postfix_InventoryItemSpawn(
-            InventoryItem.ITEM_TYPE type,
-            int quantity,
-            Vector3 position,
-            float StartSpeed,
-            PickUp __result)
+        private static void Postfix_InventoryItemSpawn(PickUp __result, Action<PickUp> __state)
         {
-            if (IsHost && Sync != null && Mgr.SyncPickups && __result != null)
+            if (__result != null)
             {
-                Sync.RegisterHostPickup(__result, type, quantity, position, StartSpeed);
+                __state?.Invoke(__result);
+            }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(PickUp), nameof(PickUp.SetInitialSpeedAndDiraction))]
+        private static void Postfix_PickUpSetSpeedDir(PickUp __instance, float __0, float __1)
+        {
+            if (IsHost && Sync != null && __instance != null)
+            {
+                Sync.SetQueuedPickupVelocity(__instance, __0, __1);
             }
         }
 
@@ -221,10 +263,48 @@ namespace COTLOnlineCoop.Patches
             return true;
         }
 
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(Interaction_Chest), nameof(Interaction_Chest.Reveal))]
+        private static void Postfix_ChestReveal(Interaction_Chest __instance)
+        {
+            if (IsHost && Sync != null && __instance != null)
+            {
+                Sync.BroadcastChestState(__instance, opened: true);
+            }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(Interaction_Chest), nameof(Interaction_Chest.RevealBossReward))]
+        private static void Postfix_ChestRevealBossReward(Interaction_Chest __instance)
+        {
+            if (IsHost && Sync != null && __instance != null)
+            {
+                Sync.BroadcastChestState(__instance, opened: true);
+            }
+        }
+
+        [HarmonyPostfix]
+        [HarmonyPatch(typeof(Interaction_ChestBossRoom), nameof(Interaction_ChestBossRoom.Reveal))]
+        private static void Postfix_BossRoomChestReveal(Interaction_ChestBossRoom __instance)
+        {
+            if (IsHost && Sync != null && __instance != null)
+            {
+                Sync.BroadcastBossRoomChestState(__instance);
+            }
+        }
+
         #endregion
 
-        #region 5. World Interactions (Chests, Shrines, Trees, Rocks, Crops, Podiums, Followers)
+        #region 5. World Interactions (Single-Authority Shared Interactions; Personal Menus Local)
 
+        /// <summary>
+        /// Opus P0-6 FIX:
+        /// - Personal menus (build, cooking, follower wheel, shops, wardrobe, etc.) stay strictly local on whoever opened them.
+        /// - Shared interactions (chests, shrines, podiums, doors, revives, trees, rocks, bosses):
+        ///   * On Host: Goat (players[1]) acts ONLY via InteractionEvent packets (never double-fires from simulated input!).
+        ///   * On Client: Client requests shared interactions via InteractionEvent (throttled) and waits for Host replay so
+        ///     nothing executes twice or diverges!
+        /// </summary>
         [HarmonyPrefix]
         [HarmonyPatch(typeof(Interactor), "Interact", new Type[] { typeof(Interaction) })]
         private static bool Prefix_InteractorInteract(Interactor __instance, Interaction interaction)
@@ -235,8 +315,6 @@ namespace COTLOnlineCoop.Patches
             StateMachine sm = __instance != null ? __instance.GetComponent<StateMachine>() : null;
             PlayerFarming pf = sm != null ? sm.GetComponent<PlayerFarming>() : null;
 
-            // CRITICAL: Never let the REMOTE player's character open a personal menu (build, kitchen,
-            // follower wheel, shop, wardrobe, etc.) on the LOCAL player's screen!
             if (pf != null && Input.VirtualInputManager.IsRemoteControlledPlayer(pf) && FullWorldSync.IsPersonalMenuInteraction(interaction))
             {
                 return false;
@@ -244,23 +322,28 @@ namespace COTLOnlineCoop.Patches
 
             if (IsHost)
             {
-                // Host broadcasts Lamb's important/shared interactions (player 0) to Client.
-                if (pf == null || pf.isLamb)
+                // Goat's shared interactions are driven strictly by Client's InteractionEvent request (zero double-fire!)
+                if (pf != null && !pf.isLamb)
                 {
-                    Sync.BroadcastInteraction(interaction, sm);
+                    return false;
                 }
+                Sync.BroadcastInteraction(interaction, sm);
                 return true;
             }
 
             if (IsClient)
             {
-                // Allow Client's local Goat (players[1]) to chop trees, mine rocks, open personal menus locally, and interact.
-                // Relay only important/shared interactions to Host (personal menus stay local; results sync via StructureEvent).
-                if (pf != null && !pf.isLamb)
+                if (pf == null || pf.isLamb)
                 {
-                    Sync.BroadcastInteraction(interaction, sm);
+                    return false;
+                }
+                if (FullWorldSync.IsPersonalMenuInteraction(interaction))
+                {
                     return true;
                 }
+
+                // Request Host to execute this shared interaction once & echo back
+                Sync.RequestSharedInteractionFromClient(interaction, sm);
                 return false;
             }
 
@@ -314,12 +397,24 @@ namespace COTLOnlineCoop.Patches
 
         #endregion
 
-        #region 7. Tarot Cards & Cult Upgrades Sync
+        #region 7. Tarot Cards & Cult Upgrades Sync (Opus P1-4: Owner-Only Grant)
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(TrinketManager), nameof(TrinketManager.AddTrinket))]
+        private static bool Prefix_AddTrinket(PlayerFarming playerFarming)
+        {
+            if (Mgr == null || !Mgr.IsConnectedSession || Sync == null || Sync.IsApplyingRemoteTrinket || playerFarming == null)
+                return true;
+
+            // Only the machine that owns this player rolls/grants the tarot card; the other machine receives TrinketSync!
+            return !Input.VirtualInputManager.IsRemoteControlledPlayer(playerFarming);
+        }
 
         [HarmonyPostfix]
         [HarmonyPatch(typeof(TrinketManager), nameof(TrinketManager.AddTrinket))]
-        private static void Postfix_AddTrinket(TarotCards.TarotCard card, PlayerFarming playerFarming)
+        private static void Postfix_AddTrinket(TarotCards.TarotCard card, PlayerFarming playerFarming, bool __runOriginal)
         {
+            if (!__runOriginal) return;
             if (Mgr != null && Mgr.IsConnectedSession && Sync != null && !Sync.IsApplyingRemoteTrinket && card != null)
             {
                 Sync.BroadcastTrinketAdded(card, playerFarming);
